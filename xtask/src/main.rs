@@ -74,9 +74,9 @@ fn main() -> Result<()> {
     fs::create_dir_all(&out)?;
     let sdd = fs::read(root.join("firmware/sdd_xr819.bin"))?;
     for (name, bytes) in [
-        ("boot_xr819.bin", boot),
-        ("fw_xr819.bin", fw),
-        ("sdd_xr819.bin", sdd),
+        ("boot_xr819_open.bin", boot),
+        ("fw_xr819_open.bin", fw),
+        ("sdd_xr819_open.bin", sdd),
     ] {
         let p = out.join(name);
         fs::write(&p, bytes)?;

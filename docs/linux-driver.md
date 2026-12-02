@@ -12,7 +12,7 @@ Install Rust with [rustup](https://rustup.rs/). The repository pins its nightly 
 cargo xtask image
 ```
 
-This writes `boot_xr819.bin`, `fw_xr819.bin` and `sdd_xr819.bin` to `target/images/`. The build is reproducible: a fresh checkout produces byte-identical images. CI also builds them on every push to `main` and keeps them for 14 days, with their SHA-256 sums, as a workflow artifact named `xr819-<commit>`.
+This writes `boot_xr819_open.bin`, `fw_xr819_open.bin` and `sdd_xr819_open.bin` to `target/images/`. The build is reproducible: a fresh checkout produces byte-identical images. CI also builds them on every push to `main` and keeps them for 14 days, with their SHA-256 sums, as a workflow artifact named `xr819-<commit>`.
 
 ## Prepare the kernel
 
@@ -29,9 +29,9 @@ The driver requests three files from the `xr819/` subdirectory of the firmware d
 
 | File | What it is |
 |---|---|
-| `boot_xr819.bin` | The bootloader, built from this repository |
-| `fw_xr819.bin` | The firmware, built from this repository |
-| `sdd_xr819.bin` | Radio configuration data, copied from [`firmware/sdd_xr819.bin`](https://github.com/ArthurHeymans/xradio-open-firmware/blob/main/firmware/sdd_xr819.bin); the same file the vendor ships for every XR819 board |
+| `boot_xr819_open.bin` | The bootloader, built from this repository |
+| `fw_xr819_open.bin` | The firmware, built from this repository |
+| `sdd_xr819_open.bin` | Radio configuration data, copied from [`firmware/sdd_xr819.bin`](https://github.com/ArthurHeymans/xradio-open-firmware/blob/main/firmware/sdd_xr819.bin); the same file the vendor ships for every XR819 board |
 
 1. Back up the existing `xr819/` directory.
 2. Copy the three files into it.
@@ -48,7 +48,7 @@ XR819 open Rust native
 
 | Symptom | Cause and fix |
 |---|---|
-| The driver reports that `xr819/boot_xr819.bin` or `fw_xr819.bin` is missing | The images are not in the firmware directory under the `xr819/` subdirectory. Copy them there. |
-| The driver reports that `xr819/sdd_xr819.bin` is missing | The configuration file was not installed. Copy it from `target/images/`. |
+| The driver reports that `xr819/boot_xr819_open.bin` or `fw_xr819_open.bin` is missing | The images are not in the firmware directory under the `xr819/` subdirectory. Copy them there. |
+| The driver reports that `xr819/sdd_xr819_open.bin` is missing | The configuration file was not installed. Copy it from `target/images/`. |
 | Binding fails with `-EINVAL` after an unbind | The chip still runs the previous firmware and cannot accept a new download. Use a kernel whose XR819 SDIO support resets the card on probe, as [`9989efc3a837`](https://github.com/ArthurHeymans/linux/commit/9989efc3a837) in the driver series does. |
-| The log does not show `XR819 open Rust native` | First check that the probe and the firmware download succeeded. If they did, the runtime that started is not this one: check that the copied `fw_xr819.bin` is the one from `target/images/`. |
+| The log does not show `XR819 open Rust native` | First check that the probe and the firmware download succeeded. If they did, the runtime that started is not this one: check that the copied `fw_xr819_open.bin` is the one from `target/images/`. |
