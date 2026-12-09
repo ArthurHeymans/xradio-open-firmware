@@ -42,6 +42,9 @@ const fn is_behind(distance: u16) -> bool {
 impl<T, const N: usize> Reorder<T, N> {
     /// A window of `window` frames (at most `N`) starting at `head`.
     pub fn new(head: u16, window: u16) -> Self {
+        // Slots are sequence numbers modulo `N`: across the wrap they stay
+        // distinct only if `N` divides 4096.
+        const { assert!(4096 % N == 0) };
         Self {
             head: head & SEQUENCE_MASK,
             window: window.clamp(1, N as u16),
@@ -229,5 +232,129 @@ mod tests {
         reorder.flush(&mut |item| released.push(item));
         assert_eq!(released.last(), Some(&Released::Deliver(6)));
         assert_eq!((reorder.head(), reorder.held()), (7, 0));
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Any `N` dividing 4096 behaves alike; a small one keeps the loops short.
+    const N: usize = 4;
+
+    /// Any state `Reorder` can be in: held frames lie inside the window, in
+    /// their own slots, and `count` counts them.
+    fn any_reorder() -> Reorder<u16, N> {
+        let head = kani::any_where(|&head: &u16| head <= SEQUENCE_MASK);
+        let window = kani::any_where(|&window: &u16| (1..=N as u16).contains(&window));
+        let mut reorder = Reorder::new(head, window);
+        reorder.delivered = kani::any();
+        for distance in 1..N as u16 {
+            if distance < window && kani::any() {
+                let sequence = (head + distance) & SEQUENCE_MASK;
+                reorder.held[Reorder::<u16, N>::slot(sequence)] = Some((sequence, sequence));
+                reorder.count += 1;
+            }
+        }
+        reorder
+    }
+
+    fn assert_consistent(reorder: &Reorder<u16, N>) {
+        let mut count = 0;
+        for (slot, held) in reorder.held.iter().enumerate() {
+            if let Some((sequence, item)) = *held {
+                let distance = ahead(reorder.head, sequence);
+                assert!(distance >= 1 && distance < reorder.window);
+                assert_eq!(Reorder::<u16, N>::slot(sequence), slot);
+                assert_eq!(item, sequence);
+                count += 1;
+            }
+        }
+        assert_eq!(count, reorder.count);
+        assert!(reorder.head <= SEQUENCE_MASK);
+    }
+
+    /// What one call released.
+    struct Out {
+        frames: [(bool, u16); N + 1],
+        len: usize,
+        dropped: bool,
+    }
+
+    impl Out {
+        fn record(&mut self, released: Released<u16>) {
+            self.frames[self.len] = match released {
+                Released::Deliver(sequence) => (true, sequence),
+                Released::Drop(sequence) => {
+                    self.dropped = true;
+                    (false, sequence)
+                }
+            };
+            self.len += 1;
+        }
+    }
+
+    /// From any consistent state, one frame, BlockAckReq or given-up hole
+    /// leaves a consistent state; no frame is lost or released twice; frames
+    /// released together leave in sequence order; and a frame is dropped
+    /// only as a repeat of a held frame or of a recently delivered one,
+    /// which the record of the last 64 positions keeps track of. A given-up
+    /// hole always releases a frame if any is held.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_step_keeps_frames_whole_and_ordered() {
+        let mut reorder = any_reorder();
+        let (head, held, delivered) = (reorder.head, reorder.count, reorder.delivered);
+        let was_held = reorder.held;
+        let sequence = kani::any_where(|&s: &u16| s <= SEQUENCE_MASK);
+        let mut out = Out {
+            frames: [(false, 0); N + 1],
+            len: 0,
+            dropped: false,
+        };
+        let received = match kani::any::<u8>() % 3 {
+            0 => {
+                reorder.receive(sequence, sequence, &mut |r| out.record(r));
+                true
+            }
+            1 => {
+                reorder.advance_to(sequence, &mut |r| out.record(r));
+                false
+            }
+            _ => {
+                reorder.skip_hole(&mut |r| out.record(r));
+                // Giving up a hole releases at least the oldest held frame,
+                // so `flush` ends.
+                assert!(held == 0 || out.len > 0);
+                false
+            }
+        };
+        assert_consistent(&reorder);
+        assert_eq!(out.len + reorder.count, held + usize::from(received));
+        let mut i = 1;
+        while i < out.len {
+            assert!(ahead(head, out.frames[i - 1].1) < ahead(head, out.frames[i].1));
+            i += 1;
+        }
+        // The record moves with the head and marks what was delivered.
+        let moved = u32::from(ahead(head, reorder.head));
+        let mut expected = delivered.checked_shl(moved).unwrap_or(0);
+        let mut i = 0;
+        while i < out.len {
+            let back = u32::from(ahead(out.frames[i].1, reorder.head));
+            if out.frames[i].0 && (1..=64).contains(&back) {
+                expected |= 1 << (back - 1);
+            }
+            i += 1;
+        }
+        assert_eq!(reorder.delivered, expected);
+        if out.dropped {
+            let back = u32::from(ahead(sequence, head));
+            let repeat_of_held =
+                was_held[Reorder::<u16, N>::slot(sequence)] == Some((sequence, sequence));
+            let repeat_of_delivered =
+                (1..=64).contains(&back) && delivered & (1 << (back - 1)) != 0;
+            assert!(received && out.len == 1 && (repeat_of_held || repeat_of_delivered));
+        }
     }
 }

@@ -16,6 +16,7 @@ const USAGE: &str = "usage: cargo xtask <command>
   verify [fast|full]          checks to pass before review (default fast)
   check                       stack-depth check of the linked runtime
   image [output-directory]    build the bootloader, runtime and SDD images
+  kani                        the Kani proofs
   miri                        the firmware's host tests under Miri
   docs                        generate the register pages
   check-site SITE [BASEURL]   check a built copy of the manual";
@@ -89,6 +90,7 @@ fn main() -> Result<()> {
         ["check"] => check(),
         ["image"] => image(root, &target, &target.join("images")),
         ["image", out] => image(root, &target, Path::new(out)),
+        ["kani"] => verify::kani(root),
         ["miri"] => verify::miri(root),
         ["docs"] => docs::generate(root),
         ["check-site", site] => site::check(Path::new(site), ""),

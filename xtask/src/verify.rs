@@ -8,7 +8,7 @@ pub enum Tier {
     /// Formatting, Clippy for host and ARM, tests, the generated register
     /// pages and the stack check.
     Fast,
-    /// `Fast`, then Miri over the host tests.
+    /// `Fast`, then Kani's proofs and Miri over the host tests.
     Full,
 }
 
@@ -77,6 +77,18 @@ pub fn cargo(root: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Kani's proofs, by exact name: a renamed or deleted proof fails here.
+pub const KANI_HARNESSES: &[&str] =
+    &["rx_reorder::proofs::every_step_keeps_frames_whole_and_ordered"];
+
+pub fn kani(root: &Path) -> Result<()> {
+    let mut args = vec!["kani", "--lib", "-p", "xr819-firmware", "--exact"];
+    for harness in KANI_HARNESSES {
+        args.extend(["--harness", harness]);
+    }
+    cargo(root, &args)
+}
+
 /// Miri over the firmware's host tests.
 pub fn miri(root: &Path) -> Result<()> {
     cargo(
@@ -94,6 +106,7 @@ pub fn run(root: &Path, tier: Tier, stack_check: impl FnOnce() -> Result<()>) ->
     println!("==> cargo xtask check");
     stack_check()?;
     if tier == Tier::Full {
+        kani(root)?;
         miri(root)?;
     }
     let tier = match tier {
