@@ -32,10 +32,9 @@ impl Interface {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VifState {
-    pub mode: u8,
-    pub active: bool,
+    pub phase: VifPhase,
     pub control_bits: u32,
     pub basic_rates: u32,
     pub bssid: [u8; 6],
@@ -68,12 +67,33 @@ impl HtLimits {
 }
 type Station = ([u8; 6], HtLimits);
 
+/// Where an interface record is between RESET, JOIN or START, and RESET.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VifPhase {
+    Down,
+    /// Set up for `Role`, but not published: another interface held the
+    /// radio.
+    Prepared(Role),
+    /// Published: the interface operates.
+    Operating(Role),
+}
+
+impl VifPhase {
+    pub const fn role(self) -> Option<Role> {
+        match self {
+            Self::Down => None,
+            Self::Prepared(role) | Self::Operating(role) => Some(role),
+        }
+    }
+
+    pub const fn is_operating(self) -> bool {
+        matches!(self, Self::Operating(_))
+    }
+}
+
 /// One interface.
 pub(crate) struct Vif {
-    /// 1 while a JOIN prepares the record, 0 when down.
-    pub(crate) mode: Cell<u8>,
-    /// Nonzero while the interface operates (2 for the synthetic record).
-    pub(crate) active: Cell<u8>,
+    pub(crate) phase: Cell<VifPhase>,
     /// Vendor control bits: bit 0 plus the JOIN probe selector.
     pub(crate) flags: Cell<u32>,
     /// Vendor rate configuration: byte 2 band, 3 preamble, 4 and 5 lowest
@@ -91,8 +111,6 @@ pub(crate) struct Vif {
     pub(crate) own_mac: [Cell<u8>; 6],
     pub(crate) bssid: [Cell<u8>; 6],
     pub(crate) channel: Cell<u16>,
-    /// 3 once JOIN publishes the operating record.
-    pub(crate) activity_state: Cell<u8>,
     /// Link whose per-TID sequence counters host QoS data uses.
     pub(crate) internal_link: Cell<u16>,
     /// An access point's stations by host link (MAP_LINK).
@@ -102,8 +120,7 @@ pub(crate) struct Vif {
 impl Vif {
     const fn new() -> Self {
         Self {
-            mode: Cell::new(0),
-            active: Cell::new(0),
+            phase: Cell::new(VifPhase::Down),
             flags: Cell::new(0),
             rate_bytes: [const { Cell::new(0) }; 8],
             default_rates: [const { Cell::new(0) }; 2],
@@ -116,14 +133,13 @@ impl Vif {
             own_mac: [const { Cell::new(0) }; 6],
             bssid: [const { Cell::new(0) }; 6],
             channel: Cell::new(0),
-            activity_state: Cell::new(0),
             internal_link: Cell::new(0),
             stations: [const { Cell::new(None) }; LINKS],
         }
     }
 
     fn is_access_point(&self) -> bool {
-        self.mode.get() == Role::AccessPoint as u8
+        self.phase.get().role() == Some(Role::AccessPoint)
     }
 
     fn map_station(&self, link: u8, peer: [u8; 6]) -> bool {
@@ -224,7 +240,8 @@ pub fn active_interface() -> Option<u8> {
 }
 
 pub fn is_active(interface: u8) -> bool {
-    is_operating_interface(interface) && vif(interface).is_some_and(|vif| vif.active.get() != 0)
+    is_operating_interface(interface)
+        && vif(interface).is_some_and(|vif| vif.phase.get().is_operating())
 }
 
 pub(crate) fn internal_link(interface: u8) -> Option<u16> {
@@ -269,9 +286,7 @@ pub(crate) fn default_rate(interface: u8, index: usize) -> Option<u8> {
 
 /// Scan publishes the synthetic record as active.
 pub(crate) fn publish_synthetic_scan_record() {
-    let record = &VIFS.records[2];
-    record.active.set(2);
-    record.flags.set(0x4000);
+    VIFS.records[2].flags.set(0x4000);
 }
 
 pub(crate) fn set_all_own_mac_byte(index: usize, value: u8) {
@@ -390,7 +405,7 @@ pub fn apply_edca(
 
 fn prepare_record(vif: &Vif, parameters: &RecordParameters, own_mac: [u8; 6], basic_rates: u32) {
     let lowest_rate = basic_rates.trailing_zeros().min(6) as u8;
-    vif.mode.set(parameters.role as u8);
+    vif.phase.set(VifPhase::Prepared(parameters.role));
     vif.flags.set(parameters.control_bits);
     set_rate_configuration(vif, 0x117);
     vif.rate_bytes[2].set(parameters.band);
@@ -427,26 +442,23 @@ fn acquire_radio(vifs: &Vifs, interface: u8) -> bool {
     }
 }
 
-fn publish_sta(vif: &Vif) {
-    vif.active.set(2);
+fn publish_sta(vif: &Vif, role: Role) {
     vif.recompute_effective_links();
-    vif.activity_state.set(3);
+    vif.phase.set(VifPhase::Operating(role));
 }
 
 fn deactivate_record(vif: &Vif) {
     vif.stations.iter().for_each(|station| station.set(None));
-    vif.active.set(0);
-    vif.mode.set(0);
+    vif.phase.set(VifPhase::Down);
     vif.flags.set(0);
     vif.allowed_links.set(0);
     vif.effective_links.set(0);
-    vif.activity_state.set(0);
 }
 
 #[cfg(target_arch = "arm")]
 pub fn join_gate(interface: Interface, channel: u16) -> Result<(), JoinStateError> {
     let other = interface.other().record();
-    if other.active.get() != 0 && other.channel.get() != channel {
+    if other.phase.get().is_operating() && other.channel.get() != channel {
         Err(JoinStateError::ChannelConflict)
     } else {
         Ok(())
@@ -521,7 +533,7 @@ fn activate(
     if !acquire_radio(&VIFS, interface.index()) {
         return Err(JoinStateError::Busy);
     }
-    publish_sta(record);
+    publish_sta(record, parameters.role);
     crate::phy::state().retained_state.set(3);
     Ok(())
 }
@@ -541,8 +553,7 @@ pub fn teardown(interface: Interface) {
 pub fn snapshot(interface: u8) -> Option<VifState> {
     let record = vif(interface)?;
     Some(VifState {
-        mode: record.mode.get(),
-        active: record.active.get() != 0,
+        phase: record.phase.get(),
         control_bits: record.flags.get(),
         basic_rates: record.basic_rates.get(),
         bssid: record.bssid.each_ref().map(Cell::get),
@@ -553,18 +564,6 @@ pub fn snapshot(interface: u8) -> Option<VifState> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn activity_semantics_exclude_synthetic_record() {
-        let vifs = Vifs {
-            records: [const { Vif::new() }; VIF_COUNT],
-            radio_owner: Cell::new(None),
-        };
-        vifs.records[0].active.set(2);
-        vifs.records[2].active.set(2);
-        assert!(!is_operating_interface(2));
-        assert_eq!(vifs.records[2].active.get(), 2);
-    }
 
     #[test]
     fn radio_ownership_is_exclusive_until_teardown() {
@@ -580,7 +579,7 @@ mod tests {
     #[test]
     fn negotiated_limits_follow_the_mapped_station() {
         let v = Vif::new();
-        v.mode.set(Role::AccessPoint as u8);
+        v.phase.set(VifPhase::Operating(Role::AccessPoint));
         v.map_station(1, [1; 6]);
         v.map_station(2, [2; 6]);
         v.set_peer_ht(&[1, 2, 1, 1, 1, 1, 1, 1, 1]);
@@ -608,14 +607,14 @@ mod tests {
     fn links_name_a_stations_ap_or_an_access_points_stations() {
         let (ap, station) = ([2; 6], [3; 6]);
         let vif = Vif::new();
-        vif.mode.set(Role::Station as u8);
+        vif.phase.set(VifPhase::Operating(Role::Station));
         vif.bssid
             .iter()
             .zip(ap)
             .for_each(|(byte, value)| byte.set(value));
         assert!(!vif.map_station(1, station));
         assert_eq!((vif.link_peer(0), vif.link_peer(1)), (Some(ap), None));
-        vif.mode.set(Role::AccessPoint as u8);
+        vif.phase.set(VifPhase::Operating(Role::AccessPoint));
         assert!(
             vif.map_station(2, station)
                 && !vif.map_station(0, station)
@@ -632,19 +631,13 @@ mod tests {
     #[test]
     fn teardown_clears_operating_fields() {
         let vif = Vif::new();
-        vif.active.set(2);
-        vif.mode.set(6);
+        vif.phase.set(VifPhase::Operating(Role::AccessPoint));
         vif.flags.set(u32::MAX);
         vif.allowed_links.set(0x8001);
         vif.effective_links.set(1);
-        vif.activity_state.set(3);
         deactivate_record(&vif);
-        assert_eq!(
-            (vif.active.get(), vif.mode.get(), vif.flags.get()),
-            (0, 0, 0)
-        );
+        assert_eq!((vif.phase.get(), vif.flags.get()), (VifPhase::Down, 0));
         assert_eq!((vif.allowed_links.get(), vif.effective_links.get()), (0, 0));
-        assert_eq!(vif.activity_state.get(), 0);
     }
 
     #[test]

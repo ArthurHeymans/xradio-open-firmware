@@ -722,22 +722,17 @@ pub fn service_pending(
     let mut effective_link = effective_mask & link_bit != 0;
     let frame_kind = context.frame_control.get() & 0xff;
     if !effective_link && frame_kind != 0xd0 && effective_mask == 0 {
-        let radio_state = vif.activity_state.get();
-        if radio_state == 2 || radio_state == 3 {
-            let effective_mask = if interface < 2 {
-                vif.recompute_effective_links()
-            } else {
-                vif.effective_links.set(active_mask);
-                active_mask
-            };
-            effective_link = effective_mask & link_bit != 0;
+        // Only interfaces 0 and 1 operate.
+        if vif.phase.get().is_operating() {
+            effective_link = vif.recompute_effective_links() & link_bit != 0;
         }
     }
-    let state = vif.mode.get();
     let decision = pending_task_decision(PendingTaskInput {
         active_link: active_mask & link_bit != 0,
         link_gate_requests_removal: effective_link || frame_kind == 0xd0,
-        vif_operating: state == 4 || state == 6,
+        // Vendor modes 4 and 6: an access point or P2P group owner, which
+        // START does not set up.
+        vif_operating: vif.phase.get().role() == Some(crate::vif::Role::AccessPoint),
         expired,
     });
 
