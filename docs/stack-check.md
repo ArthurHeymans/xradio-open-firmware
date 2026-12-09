@@ -2,7 +2,7 @@
 title: Stack usage check
 description: How cargo xtask check bounds the XR819 firmware's stack use from the linked ELF.
 ---
-The firmware runs on 8 KiB of mode stacks in DTCM. `cargo xtask check` cross-builds the release runtime and computes the deepest stack use of its three entry points from the linked ELF. CI runs it on every push. `cargo xtask image` only builds and packs.
+The firmware runs on 8 KiB of mode stacks in DTCM. `cargo xtask check` cross-builds the release runtime and computes the deepest stack use of its three entry points from the linked ELF. CI runs it on every pull request and every push to `main`. `cargo xtask image` only builds and packs.
 
 The check is a regression test, not a proof of the maximum stack use on every hardware path.
 

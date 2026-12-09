@@ -2,13 +2,24 @@ mod docs;
 mod image;
 #[cfg(test)]
 mod image_tests;
+mod site;
 mod stack;
+mod verify;
 use anyhow::{Context, Result, ensure};
 use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
 };
+
+const USAGE: &str = "usage: cargo xtask <command>
+  verify [fast|full]          checks to pass before review (default fast)
+  check                       stack-depth check of the linked runtime
+  image [output-directory]    build the bootloader, runtime and SDD images
+  miri                        the firmware's host tests under Miri
+  docs                        generate the register pages
+  check-site SITE [BASEURL]   check a built copy of the manual";
+
 fn build(root: &Path, target_dir: &Path, target: &str, bin: &str) -> Result<PathBuf> {
     let status = Command::new(env!("CARGO"))
         .args([
@@ -33,45 +44,21 @@ fn build(root: &Path, target_dir: &Path, target: &str, bin: &str) -> Result<Path
     ensure!(status.success(), "build failed: {bin}");
     Ok(target_dir.join(target).join("release").join(bin))
 }
-fn main() -> Result<()> {
-    let mut args = env::args_os().skip(1);
-    let command = args.next();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let check = match command.as_ref().and_then(|c| c.to_str()) {
-        Some("docs") => {
-            ensure!(args.len() == 0, "docs takes no arguments");
-            return docs::generate(root);
-        }
-        Some("image") => false,
-        Some("check") => true,
-        _ => anyhow::bail!(
-            "usage: cargo xtask image [output-directory] | cargo xtask check | cargo xtask docs"
-        ),
-    };
-    ensure!(!check || args.len() == 0, "check takes no arguments");
-    let target = env::current_dir()?.join(
-        env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| root.join("target")),
-    );
-    let out = args
-        .next()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| target.join("images"));
-    ensure!(args.next().is_none(), "too many arguments");
-    let fw = build(root, &target, "thumbv5te-none-eabi", "hif-startup")?;
-    if check {
-        return stack::check(&fs::read(fw)?);
-    }
-    let fw = image::runtime(&fs::read(fw)?)?;
-    let boot = build(
+
+fn runtime_elf(root: &Path, target: &Path) -> Result<Vec<u8>> {
+    Ok(fs::read(build(
         root,
-        &target,
-        "armv5te-none-eabi",
-        "download-boot-sectioned",
-    )?;
+        target,
+        "thumbv5te-none-eabi",
+        "hif-startup",
+    )?)?)
+}
+
+fn image(root: &Path, target: &Path, out: &Path) -> Result<()> {
+    let fw = image::runtime(&runtime_elf(root, target)?)?;
+    let boot = build(root, target, "armv5te-none-eabi", "download-boot-sectioned")?;
     let boot = image::bootstrap(&fs::read(boot)?)?;
-    fs::create_dir_all(&out)?;
+    fs::create_dir_all(out)?;
     let sdd = fs::read(root.join("firmware/sdd_xr819.bin"))?;
     for (name, bytes) in [
         ("boot_xr819_open.bin", boot),
@@ -83,4 +70,29 @@ fn main() -> Result<()> {
         println!("{}", p.display());
     }
     Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let target = env::current_dir()?.join(
+        env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("target")),
+    );
+    let check = || stack::check(&runtime_elf(root, &target)?);
+    match args[..] {
+        ["verify", ref tier @ ..] if tier.len() <= 1 => {
+            verify::run(root, verify::Tier::parse(tier.first().copied())?, check)
+        }
+        ["check"] => check(),
+        ["image"] => image(root, &target, &target.join("images")),
+        ["image", out] => image(root, &target, Path::new(out)),
+        ["miri"] => verify::miri(root),
+        ["docs"] => docs::generate(root),
+        ["check-site", site] => site::check(Path::new(site), ""),
+        ["check-site", site, baseurl] => site::check(Path::new(site), baseurl),
+        _ => anyhow::bail!("{USAGE}"),
+    }
 }

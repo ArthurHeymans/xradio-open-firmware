@@ -1,6 +1,7 @@
 name: Firmware checks
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
   schedule:
@@ -15,14 +16,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked -p xtask --all-targets -- -D warnings
-      - run: cargo clippy --locked -p xr819-firmware --lib --tests
-      # The two firmware executables target different ARM ISAs; xtask builds
-      # them below. Build the firmware library and the host packer natively.
-      - run: cargo build --locked --workspace --lib --bin xtask
-      - run: cargo test --locked --workspace
-      - run: cargo xtask check
+      - run: cargo xtask verify
       - run: cargo xtask image
       - name: Record checksums
         working-directory: target/images

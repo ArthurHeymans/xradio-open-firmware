@@ -26,7 +26,7 @@ cargo xtask docs                    # writes docs/_includes/registers/
 cd docs && jekyll serve --baseurl ""
 ```
 
-`cargo xtask docs` parses the Rust sources, including ARM-only items, and fails on anything it cannot place: an unknown register type, overlapping fields, or a register block without a base address. It writes the fragments and `docs/_data/registers.json`; neither is committed. CI then builds the site and runs `.github/scripts/check-site.py`, which fails on broken links or anchors, duplicate IDs and pages without a title.
+`cargo xtask docs` parses the Rust sources, including ARM-only items, and fails on anything it cannot place: an unknown register type, overlapping fields, or a register block without a base address. It writes the fragments and `docs/_data/registers.json`; neither is committed. CI then builds the site and runs `cargo xtask check-site _site /xradio-open-firmware`, which fails on broken links or anchors, duplicate IDs and pages without a title.
 
 ## Conventions
 
