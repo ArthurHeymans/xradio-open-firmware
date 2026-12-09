@@ -109,7 +109,7 @@ pub struct OrdinaryBatchPlan {
 }
 
 impl OrdinaryBatchPlan {
-    pub const fn len(self) -> usize {
+    pub(crate) const fn len(self) -> usize {
         self.len as usize
     }
 

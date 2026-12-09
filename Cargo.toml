@@ -27,15 +27,18 @@ default = ["xr819"]
 xr819 = []
 
 [dependencies]
-aes = { version = "0.8.4", default-features = false }
 critical-section = { version = "1.2", features = ["restore-state-bool"] }
-ccm = { version = "0.5.0", default-features = false }
 tock-registers = "0.10.1"
 zerocopy = { version = "0.8", features = ["derive"] }
 
 [target.'cfg(target_arch = "arm")'.dependencies]
 aarch32-cpu = "0.4.0"
 aarch32-rt = "0.5.0"
+
+# Host builds stand in RustCrypto for the CCMP engine.
+[target.'cfg(not(target_arch = "arm"))'.dependencies]
+aes = { version = "0.8.4", default-features = false }
+ccm = { version = "0.5.0", default-features = false }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 critical-section = { version = "1.2", features = ["std"] }

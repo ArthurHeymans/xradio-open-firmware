@@ -1153,6 +1153,7 @@ fn encode_status_indication(id: u16, status: u32, output: &mut [u8]) -> Result<u
     Ok(LEN)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn encode_receive_indication(
     if_id: u8,
     status: u32,

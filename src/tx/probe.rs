@@ -505,15 +505,13 @@ pub fn service_active_probe(
         return ActiveProbeReport::Idle;
     };
 
-    let prepared = match {
-        prepare_probe_publication(
-            &mut engine.scratch,
-            template,
-            ssid,
-            opportunity.channel,
-            opportunity.if_id,
-        )
-    } {
+    let prepared = match prepare_probe_publication(
+        &mut engine.scratch,
+        template,
+        ssid,
+        opportunity.channel,
+        opportunity.if_id,
+    ) {
         Ok(prepared) => prepared,
         Err(error) => {
             runtime.diagnostic = 0xf000 | error as u16;

@@ -314,7 +314,6 @@ struct HifSequenceCounters {
 /// can occur without a borrow of it. Keeping only these two single-word
 /// counters in one private static avoids exposing the complete HIF ring state
 /// globally while preserving the vendor sequence calculation exactly.
-
 static HIF_SEQUENCE: Global<core::cell::UnsafeCell<HifSequenceCounters>> =
     Global::new(core::cell::UnsafeCell::new(HifSequenceCounters {
         tx_producer: 0,

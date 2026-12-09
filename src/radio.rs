@@ -1099,7 +1099,7 @@ fn foreign_group_header(header: &Header, joined_ap: Option<[u8; 6]>) -> bool {
 
 #[cfg(test)]
 fn foreign_group_data(frame: &[u8], joined_ap: Option<[u8; 6]>) -> bool {
-    Header::parse(frame).is_some_and(|header| foreign_group_header(&header, joined_ap))
+    Header::parse(frame).is_some_and(|header| foreign_group_header(header, joined_ap))
 }
 
 /// Sender, TID and sequence number of a unicast QoS data frame to `own` that
@@ -1839,7 +1839,7 @@ mod tests {
     #[test]
     fn zero_copy_indication_fits_hif_descriptor_length() {
         assert_eq!(MAX_FRAME_LEN + WSM_RX_HEADROOM, 0x1ffe);
-        assert!(MAX_FRAME_LEN > 1840);
+        const { assert!(MAX_FRAME_LEN > 1840) };
     }
 
     #[test]

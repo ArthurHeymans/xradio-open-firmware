@@ -70,6 +70,7 @@ pub struct Firmware {
 }
 
 impl Firmware {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         transport: &'static mut Transport,
         tx_engine: &'static mut tx::TxEngine,

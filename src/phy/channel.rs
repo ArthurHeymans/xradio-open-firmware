@@ -842,7 +842,7 @@ pub(super) fn gain_computation_input(
 pub(super) fn encoded_gain_words(gain_code: u16, rssi_value: u16) -> (u32, u32) {
     let rssi = u32::from(rssi_value) & 0x3ff;
     let gain = u32::from(gain_code) & 0x3ff;
-    let quotient = if rssi == 0 { 0x800 } else { 0x0003_2f53 / rssi };
+    let quotient = 0x0003_2f53_u32.checked_div(rssi).unwrap_or(0x800);
     let companion = if quotient < 0x801 {
         0x1000 - quotient
     } else {
