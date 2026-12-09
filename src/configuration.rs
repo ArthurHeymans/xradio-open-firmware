@@ -348,17 +348,16 @@ impl SddCalibration {
 /// What the host configured: CONFIGURATION, EDCA and queue parameters and
 /// the MIBs the firmware retains.
 pub struct Configuration {
-    configured: bool,
     max_tx_msdu_lifetime: u32,
     max_rx_lifetime: u32,
     protection: [crate::tx::ProtectionPolicy; 2],
     dpd_version: u16,
-    station_id: [u8; 6],
+    /// Set by CONFIGURATION.
+    station_id: Option<[u8; 6]>,
     dpd_flags: u16,
     /// From the SDD file, for the CONFIGURATION reply.
     tx_power_ranges: Option<[TxPowerRange; 2]>,
-    edca_valid: bool,
-    edca: EdcaParameters,
+    edca: Option<EdcaParameters>,
     uapsd_information: [u8; 8],
     tx_queues: [TxQueueParameters; 4],
     probe_request: Template<MAX_TEMPLATE_FRAME_LEN>,
@@ -381,24 +380,14 @@ impl Default for Configuration {
 impl Configuration {
     pub const fn new() -> Self {
         Self {
-            configured: false,
             max_tx_msdu_lifetime: 0,
             max_rx_lifetime: 0,
             protection: [crate::tx::ProtectionPolicy::DISABLED; 2],
             dpd_version: 0,
-            station_id: [0; 6],
+            station_id: None,
             dpd_flags: 0,
             tx_power_ranges: None,
-            edca_valid: false,
-            edca: EdcaParameters {
-                queues: [crate::wsm::EdcaQueueParameters {
-                    cwmin: 0,
-                    cwmax: 0,
-                    aifns: 0,
-                    txop_limit: 0,
-                    max_rx_lifetime: 0,
-                }; 4],
-            },
+            edca: None,
             uapsd_information: [0; 8],
             tx_queues: [TxQueueParameters {
                 queue_id: 0,
@@ -438,10 +427,9 @@ impl Configuration {
             .iter_mut()
             .for_each(|policy| policy.rts_threshold = threshold);
         self.dpd_version = request.dpd_version;
-        self.station_id = request.station_id;
+        self.station_id = Some(request.station_id);
         self.dpd_flags = request.dpd_flags;
         self.tx_power_ranges = tx_power_ranges(request.dpd_data);
-        self.configured = true;
         self.tx_confirm_format = if request.padded {
             crate::wsm::TxConfirmFormat::Cw1200
         } else {
@@ -453,7 +441,7 @@ impl Configuration {
 
     /// The station address, once CONFIGURATION has arrived.
     pub fn station_id(&self) -> Option<[u8; 6]> {
-        self.configured.then_some(self.station_id)
+        self.station_id
     }
 
     pub fn tx_power_ranges(&self) -> Option<[TxPowerRange; 2]> {
@@ -461,12 +449,11 @@ impl Configuration {
     }
 
     pub fn retain_edca(&mut self, parameters: EdcaParameters) {
-        self.edca = parameters;
-        self.edca_valid = true;
+        self.edca = Some(parameters);
     }
 
     pub fn edca(&self) -> Option<EdcaParameters> {
-        self.edca_valid.then_some(self.edca)
+        self.edca
     }
 
     pub fn retain_tx_queue(&mut self, parameters: TxQueueParameters) {
