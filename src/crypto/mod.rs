@@ -28,13 +28,19 @@ mod hardware_kat {
     include!(concat!(env!("OUT_DIR"), "/hardware_ccmp_kat.rs"));
 }
 
+/// Whose frames a key protects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KeyScope {
+    /// Unicast with one peer, always Key ID 0.
+    Pairwise { peer: [u8; 6] },
+    /// Group-addressed frames of the interface.
+    Group { key_id: u8 },
+}
+
 #[derive(Clone, Copy)]
 struct KeyRecord {
-    active: bool,
-    key_type: u8,
     if_id: u8,
-    peer: [u8; 6],
-    key_id: u8,
+    scope: KeyScope,
     key: [u8; 16],
     generation: u32,
     tx_pn: u64,
@@ -45,26 +51,19 @@ struct KeyRecord {
 }
 
 impl KeyRecord {
-    const EMPTY: Self = Self {
-        active: false,
-        key_type: 0,
-        if_id: 0,
-        peer: [0; 6],
-        key_id: 0,
-        key: [0; 16],
-        generation: 0,
-        tx_pn: 0,
-        rx_pn: [0; 16],
-    };
-
     fn same_key(&self, other: &Self) -> bool {
-        self.active
-            && other.active
-            && self.key_type == other.key_type
-            && self.if_id == other.if_id
-            && self.peer == other.peer
-            && self.key_id == other.key_id
-            && self.key == other.key
+        self.if_id == other.if_id && self.scope == other.scope && self.key == other.key
+    }
+
+    const fn key_id(&self) -> u8 {
+        match self.scope {
+            KeyScope::Pairwise { .. } => 0,
+            KeyScope::Group { key_id } => key_id,
+        }
+    }
+
+    fn is_pairwise_with(&self, if_id: u8, peer: &[u8]) -> bool {
+        self.if_id == if_id && matches!(self.scope, KeyScope::Pairwise { peer: p } if p == peer)
     }
 
     fn keep_counters(&mut self, previous: &Self) {
@@ -317,8 +316,9 @@ const RESERVATION_REFUSALS: u8 = 8;
 
 /// The key table and the AES-CCM engine.
 pub struct Crypto {
-    keys: [KeyRecord; MAX_KEYS],
-    history: [KeyRecord; KEY_HISTORY],
+    keys: [Option<KeyRecord>; MAX_KEYS],
+    /// Replaced and removed keys, for their counters only.
+    history: [Option<KeyRecord>; KEY_HISTORY],
     next_history: usize,
     last_generation: u32,
     /// Slot selected by the latest new group-key install per interface.
@@ -366,8 +366,8 @@ impl Crypto {
 
     pub const fn new() -> Self {
         Self {
-            keys: [KeyRecord::EMPTY; MAX_KEYS],
-            history: [KeyRecord::EMPTY; KEY_HISTORY],
+            keys: [None; MAX_KEYS],
+            history: [None; KEY_HISTORY],
             next_history: 0,
             last_generation: 0,
             tx_group_slots: [None; crate::vif::VIF_COUNT],
@@ -385,64 +385,78 @@ impl Crypto {
         if_id: u8,
         request: &crate::wsm::AddKeyRequest<'_>,
     ) -> Result<(), KeyError> {
-        let record = self
-            .keys
-            .get_mut(usize::from(request.index))
-            .ok_or(KeyError::InvalidIndex)?;
-        let mut key = KeyRecord {
-            active: true,
-            key_type: request.key_type,
-            if_id,
-            ..KeyRecord::EMPTY
-        };
-        match request.key_type {
-            AES_GROUP => {
-                key.key.copy_from_slice(&request.data[..16]);
-                key.key_id = request.data[16] & 3;
+        let slot = usize::from(request.index);
+        if slot >= MAX_KEYS {
+            return Err(KeyError::InvalidIndex);
+        }
+        // ADD_KEY parsing keeps exactly the 40-byte key union.
+        let data: &[u8; 40] = request
+            .data
+            .try_into()
+            .map_err(|_| KeyError::InvalidLength)?;
+        let mut key = match request.key_type {
+            AES_GROUP => KeyRecord {
+                if_id,
+                scope: KeyScope::Group {
+                    key_id: data[16] & 3,
+                },
+                key: core::array::from_fn(|i| data[i]),
+                generation: 0,
+                tx_pn: 0,
                 // The receive sequence counter of the handshake, little
                 // endian: the last packet number the AP sent with this key.
-                let mut rsc = [0_u8; 8];
-                rsc[..6].copy_from_slice(&request.data[20..26]);
-                key.rx_pn = [u64::from_le_bytes(rsc); 16];
-            }
-            AES_PAIRWISE => {
-                key.peer.copy_from_slice(&request.data[..6]);
-                key.key.copy_from_slice(&request.data[8..24]);
-            }
+                rx_pn: [u64::from_le_bytes([
+                    data[20], data[21], data[22], data[23], data[24], data[25], 0, 0,
+                ]); 16],
+            },
+            AES_PAIRWISE => KeyRecord {
+                if_id,
+                scope: KeyScope::Pairwise {
+                    peer: core::array::from_fn(|i| data[i]),
+                },
+                key: core::array::from_fn(|i| data[8 + i]),
+                generation: 0,
+                tx_pn: 0,
+                rx_pn: [0; 16],
+            },
             _ => return Err(KeyError::UnsupportedType),
-        }
+        };
         // Reinstalling the same key must not reuse its CCMP nonces.
-        let identical = record.same_key(&key);
-        if identical {
-            key.keep_counters(record);
-            key.generation = record.generation;
-        } else {
+        let identical = match &self.keys[slot] {
+            Some(record) if record.same_key(&key) => {
+                key.keep_counters(record);
+                key.generation = record.generation;
+                true
+            }
+            _ => false,
+        };
+        if !identical {
             let generation = self
                 .last_generation
                 .checked_add(1)
                 .ok_or(KeyError::GenerationExhausted)?;
-            let replaced = *record;
             // Restore a retained identical key's counters from either active
             // slots (if the host moved slots) or recent history before
             // remembering the displaced slot, which could evict that entry.
-            for previous in self.keys.iter().chain(&self.history) {
+            for previous in self.keys.iter().chain(&self.history).flatten() {
                 if previous.same_key(&key) {
                     key.keep_counters(previous);
                 }
             }
             key.tx_pn = key.tx_pn.max(self.successor_packet_number(&key));
-            self.remember(replaced);
+            if let Some(replaced) = self.keys[slot].take() {
+                self.remember(replaced);
+            }
             key.generation = generation;
             self.last_generation = generation;
         }
-        let record = &mut self.keys[usize::from(request.index)];
-        *record = key;
+        self.keys[slot] = Some(key);
         // Vendor ADD_KEY (0x71ee) selects the group key for AP TX. Retain
         // its slot too, so another installed key with the same Key ID cannot
         // win by table order. cw1200 re-uploads retained keys in slot order
         // after START/JOIN; identical reinstalls must not select an old GTK.
         if !identical
-            && key.key_type == AES_GROUP
+            && let KeyScope::Group { .. } = key.scope
             && let Some(selected) = self.tx_group_slots.get_mut(usize::from(if_id))
         {
             *selected = Some(request.index);
@@ -452,8 +466,7 @@ impl Crypto {
 
     /// An index beyond the table holds no key: removing it succeeds.
     pub fn remove_key(&mut self, index: u8) {
-        if let Some(record) = self.keys.get_mut(usize::from(index)) {
-            let removed = core::mem::replace(record, KeyRecord::EMPTY);
+        if let Some(removed) = self.keys.get_mut(usize::from(index)).and_then(Option::take) {
             self.remember(removed);
         }
     }
@@ -461,13 +474,10 @@ impl Crypto {
     /// Remember counter high-water marks, not receive authority. Removing
     /// a key revokes it even if no successor is ever installed.
     fn remember(&mut self, key: KeyRecord) {
-        if !key.active {
-            return;
-        }
         // If an identical key remains installed in another slot (e.g. a host
         // moved slots and then removed the newer one), propagate the live
         // counter high-water marks so lookup cannot roll back to stale PNs.
-        for active in &mut self.keys {
+        for active in self.keys.iter_mut().flatten() {
             if active.same_key(&key) {
                 active.keep_counters(&key);
             }
@@ -475,6 +485,7 @@ impl Crypto {
         if let Some(previous) = self
             .history
             .iter_mut()
+            .flatten()
             .find(|previous| previous.same_key(&key))
         {
             previous.keep_counters(&key);
@@ -483,7 +494,7 @@ impl Crypto {
         }
         let slot = self.next_history;
         self.next_history = (slot + 1) % KEY_HISTORY;
-        self.history[slot] = key;
+        self.history[slot] = Some(key);
     }
 
     /// Where a new pairwise key's packet numbers start: after its peer's
@@ -498,18 +509,14 @@ impl Crypto {
     /// anything the old one sealed. A receiver's counters start at zero with
     /// a new key, so it takes the higher start as it is.
     fn successor_packet_number(&self, key: &KeyRecord) -> u64 {
-        if key.key_type != AES_PAIRWISE {
+        let KeyScope::Pairwise { peer } = key.scope else {
             return 0;
-        }
+        };
         self.history
             .iter()
             .chain(&self.keys)
-            .filter(|previous| {
-                previous.active
-                    && previous.key_type == AES_PAIRWISE
-                    && previous.if_id == key.if_id
-                    && previous.peer == key.peer
-            })
+            .flatten()
+            .filter(|previous| previous.is_pairwise_with(key.if_id, &peer))
             .map(|previous| previous.tx_pn)
             .max()
             .unwrap_or(0)
@@ -526,17 +533,14 @@ impl Crypto {
                 .copied()
                 .flatten()?;
             self.keys
-                .get_mut(usize::from(slot))
-                .filter(|key| key.active && key.if_id == if_id && key.key_type == AES_GROUP)
+                .get_mut(usize::from(slot))?
+                .as_mut()
+                .filter(|key| key.if_id == if_id && matches!(key.scope, KeyScope::Group { .. }))
         } else {
             self.keys
                 .iter_mut()
-                .filter(|key| {
-                    key.active
-                        && key.if_id == if_id
-                        && key.key_type == AES_PAIRWISE
-                        && key.peer == receiver
-                })
+                .flatten()
+                .filter(|key| key.is_pairwise_with(if_id, receiver))
                 .max_by_key(|key| key.generation)
         }
     }
@@ -549,7 +553,7 @@ impl Crypto {
         group_addressed: bool,
     ) -> Option<&KeyRecord> {
         self.rx_key_index(if_id, transmitter, key_id, group_addressed)
-            .map(|index| &self.keys[index])
+            .and_then(|index| self.keys[index].as_ref())
     }
 
     fn rx_key_index(
@@ -562,16 +566,15 @@ impl Crypto {
         self.keys
             .iter()
             .enumerate()
+            .filter_map(|(index, key)| Some((index, key.as_ref()?)))
             .filter(|(_, key)| {
-                key.active
-                    && key.if_id == if_id
-                    // Key ID zero is valid for a GTK too. Choose the key class from
-                    // Address 1 before lookup, rather than letting table order decide.
-                    && if group_addressed {
-                        key.key_type == AES_GROUP && key.key_id == key_id
-                    } else {
-                        key.key_type == AES_PAIRWISE && key_id == 0 && key.peer == transmitter
-                    }
+                // Key ID zero is valid for a GTK too. Choose the key class from
+                // Address 1 before lookup, rather than letting table order decide.
+                if group_addressed {
+                    key.if_id == if_id && key.scope == KeyScope::Group { key_id }
+                } else {
+                    key_id == 0 && key.is_pairwise_with(if_id, transmitter)
+                }
             })
             .max_by_key(|(_, key)| key.generation)
             .map(|(index, _)| index)
@@ -582,7 +585,8 @@ impl Crypto {
     pub fn rx_key_epoch_is_active(&self, if_id: u8, epoch: RxKeyEpoch) -> bool {
         self.keys
             .iter()
-            .any(|key| key.active && key.if_id == if_id && key.generation == epoch.0.get())
+            .flatten()
+            .any(|key| key.if_id == if_id && key.generation == epoch.0.get())
     }
 
     /// Replay check of a decrypted frame on its way to the host, in the
@@ -596,7 +600,9 @@ impl Crypto {
         let Some(index) = self.rx_key_index(if_id, &transmitter, key_id, group_addressed) else {
             return false;
         };
-        let record = &mut self.keys[index];
+        let Some(record) = self.keys[index].as_mut() else {
+            return false;
+        };
         if record.generation != epoch.0.get() {
             return false;
         }
@@ -703,7 +709,7 @@ impl Crypto {
             return Err(CcmpError::PacketNumberExhausted);
         }
         key.tx_pn += 1;
-        let (key, key_id, pn) = (key.key, key.key_id, pn_bytes(key.tx_pn));
+        let (key, key_id, pn) = (key.key, key.key_id(), pn_bytes(key.tx_pn));
         frame[header..header + CCMP_HEADER_LEN].copy_from_slice(&[
             pn[5],
             pn[4],
@@ -842,6 +848,30 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    impl Crypto {
+        fn slot(&mut self, index: usize) -> &mut KeyRecord {
+            self.keys[index].as_mut().unwrap()
+        }
+    }
+
+    fn pairwise(peer: [u8; 6], key: [u8; 16]) -> KeyRecord {
+        KeyRecord {
+            if_id: 0,
+            scope: KeyScope::Pairwise { peer },
+            key,
+            generation: 0,
+            tx_pn: 0,
+            rx_pn: [0; 16],
+        }
+    }
+
+    fn group(key_id: u8, key: [u8; 16]) -> KeyRecord {
+        KeyRecord {
+            scope: KeyScope::Group { key_id },
+            ..pairwise([0; 6], key)
+        }
+    }
     use aes::Aes128;
     use ccm::{
         Ccm,
@@ -955,7 +985,7 @@ mod tests {
             crypto
                 .add_key(0, &pairwise_request(&mut payload, 1, AP))
                 .unwrap();
-            crypto.keys[1].tx_pn = 0x84ef;
+            crypto.slot(1).tx_pn = 0x84ef;
             if remove_first {
                 crypto.remove_key(1);
             }
@@ -978,7 +1008,7 @@ mod tests {
             crypto
                 .add_key(0, &pairwise_request(&mut payload, 0, AP))
                 .unwrap();
-            crypto.keys[0].tx_pn = 42;
+            crypto.slot(0).tx_pn = 42;
             let if_id = match change {
                 0 => 1,
                 1 => {
@@ -1001,7 +1031,7 @@ mod tests {
             crypto
                 .add_key(if_id, &crate::wsm::AddKeyRequest::parse(&payload).unwrap())
                 .unwrap();
-            assert_eq!(crypto.keys[0].tx_pn, 0);
+            assert_eq!(crypto.slot(0).tx_pn, 0);
         }
         let mut crypto = Crypto::new();
         let mut payload = [0_u8; 44];
@@ -1009,12 +1039,12 @@ mod tests {
         crypto
             .add_key(0, &crate::wsm::AddKeyRequest::parse(&payload).unwrap())
             .unwrap();
-        crypto.keys[0].tx_pn = 42;
+        crypto.slot(0).tx_pn = 42;
         payload[20] = 1;
         crypto
             .add_key(0, &crate::wsm::AddKeyRequest::parse(&payload).unwrap())
             .unwrap();
-        assert_eq!(crypto.keys[0].tx_pn, 0);
+        assert_eq!(crypto.slot(0).tx_pn, 0);
     }
 
     #[test]
@@ -1029,26 +1059,16 @@ mod tests {
     fn ccmp_matches_independent_aesccm_known_answer() {
         let mut crypto = Crypto::new();
         {
-            crypto.keys[0] = KeyRecord {
-                active: true,
-                key_type: AES_PAIRWISE,
-                if_id: 0,
-                peer: [0x20, 0x05, 0xb6, 0xff, 0x01, 0x43],
-                key_id: 0,
-                key: [
-                    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
-                    0x0d, 0x0e, 0x0f,
-                ],
+            let key = core::array::from_fn(|i| i as u8);
+            crypto.keys[0] = Some(KeyRecord {
                 generation: 1,
                 tx_pn: 0x0123_4567_89aa,
-                rx_pn: [0; 16],
-            };
-            crypto.keys[1] = KeyRecord {
-                peer: [0x12, 0x42, 0x2a, 0x37, 0x70, 0x07],
+                ..pairwise([0x20, 0x05, 0xb6, 0xff, 0x01, 0x43], key)
+            });
+            crypto.keys[1] = Some(KeyRecord {
                 generation: 2,
-                tx_pn: 0,
-                ..crypto.keys[0]
-            };
+                ..pairwise([0x12, 0x42, 0x2a, 0x37, 0x70, 0x07], key)
+            });
             crypto.last_generation = 2;
         }
         let mut frame = [0_u8; 26 + 8 + 16 + 8];
@@ -1322,21 +1342,21 @@ mod tests {
             } else {
                 install_pairwise(&mut crypto, 0, key);
             }
-            let epoch = crypto.keys[0].generation;
-            crypto.keys[0].tx_pn = 42;
-            crypto.keys[0].rx_pn = core::array::from_fn(|tid| 100 + tid as u64);
+            let epoch = crypto.slot(0).generation;
+            crypto.slot(0).tx_pn = 42;
+            crypto.slot(0).rx_pn = core::array::from_fn(|tid| 100 + tid as u64);
             crypto.remove_key(0);
             if group {
                 install_group_key(&mut crypto, 0, 1, 1, key);
             } else {
                 install_pairwise(&mut crypto, 1, key);
             }
-            assert_eq!(crypto.keys[1].tx_pn, 42);
+            assert_eq!(crypto.slot(1).tx_pn, 42);
             assert_eq!(
-                crypto.keys[1].rx_pn,
+                crypto.slot(1).rx_pn,
                 core::array::from_fn(|tid| 100 + tid as u64)
             );
-            assert_ne!(crypto.keys[1].generation, epoch);
+            assert_ne!(crypto.slot(1).generation, epoch);
         }
     }
 
@@ -1345,15 +1365,16 @@ mod tests {
         let mut crypto = Crypto::new();
         for value in 0..KEY_HISTORY {
             install_pairwise(&mut crypto, 0, [value as u8; 16]);
-            crypto.keys[0].rx_pn = [100 + value as u64; 16];
+            crypto.slot(0).rx_pn = [100 + value as u64; 16];
             crypto.remove_key(0);
         }
         install_pairwise(&mut crypto, 0, [0x70; 16]);
-        crypto.keys[0].tx_pn = 1000;
+        crypto.slot(0).tx_pn = 1000;
         install_pairwise(&mut crypto, 0, [0; 16]);
-        assert_eq!(crypto.keys[0].rx_pn, [100; 16]);
+        assert_eq!(crypto.slot(0).rx_pn, [100; 16]);
         assert_eq!(
-            crypto.keys[0].tx_pn, 1000,
+            crypto.slot(0).tx_pn,
+            1000,
             "still above this peer's other queued key"
         );
     }
@@ -1370,7 +1391,7 @@ mod tests {
             crypto.add_key(0, &request),
             Err(KeyError::GenerationExhausted)
         );
-        assert_eq!(crypto.keys[0].key, old);
+        assert_eq!(crypto.slot(0).key, old);
         assert!(received_ok(&mut crypto, &old, 1));
         install_pairwise(&mut crypto, 0, old); // Identical active upload needs no new epoch.
         assert!(received_ok(&mut crypto, &old, 2));
@@ -1429,30 +1450,22 @@ mod tests {
 
     #[test]
     fn rx_key_class_is_selected_by_receiver_not_table_order() {
-        let pairwise = KeyRecord {
-            active: true,
-            key_type: AES_PAIRWISE,
-            peer: [0x02; 6],
-            key: [0x11; 16],
+        let pairwise = Some(KeyRecord {
             generation: 1,
-            ..KeyRecord::EMPTY
-        };
+            ..pairwise([0x02; 6], [0x11; 16])
+        });
         for group_id in 0..4 {
-            let group = KeyRecord {
-                active: true,
-                key_type: AES_GROUP,
-                key_id: group_id,
-                key: [0x22; 16],
+            let group = Some(KeyRecord {
                 generation: 2,
-                ..KeyRecord::EMPTY
-            };
+                ..group(group_id, [0x22; 16])
+            });
             for records in [[pairwise, group], [group, pairwise]] {
                 let mut crypto = Crypto::new();
                 crypto.keys[..2].copy_from_slice(&records);
                 for (receiver, key_id, key) in [
-                    ([0x06; 6], 0, pairwise.key),
-                    ([0xff; 6], group_id, group.key),
-                    ([0x01, 0, 0x5e, 0, 0, 1], group_id, group.key),
+                    ([0x06; 6], 0, [0x11; 16]),
+                    ([0xff; 6], group_id, [0x22; 16]),
+                    ([0x01, 0, 0x5e, 0, 0, 1], group_id, [0x22; 16]),
                 ] {
                     let mut frame = sealed_rx_frame(receiver, key_id, &key);
                     assert_eq!(decrypt_rx_frame(&mut crypto, &mut frame, 0), Ok(true));
@@ -1465,20 +1478,9 @@ mod tests {
     #[test]
     fn tx_key_class_is_selected_by_receiver_not_table_order() {
         let mut crypto = Crypto::new();
-        crypto.keys[0] = KeyRecord {
-            active: true,
-            key_type: AES_GROUP,
-            key: [0x22; 16],
-            ..KeyRecord::EMPTY
-        };
+        crypto.keys[0] = Some(group(0, [0x22; 16]));
         crypto.tx_group_slots[0] = Some(0);
-        crypto.keys[1] = KeyRecord {
-            active: true,
-            key_type: AES_PAIRWISE,
-            peer: [0x02; 6],
-            key: [0x11; 16],
-            ..KeyRecord::EMPTY
-        };
+        crypto.keys[1] = Some(pairwise([0x02; 6], [0x11; 16]));
         assert_eq!(
             crypto.tx_key(0, &[0x02; 6]).map(|key| key.key),
             Some([0x11; 16])
@@ -1510,8 +1512,8 @@ mod tests {
         frame[4..10].fill(0xff);
         crypto.encrypt_now(&mut frame, 0).unwrap();
         assert_eq!(frame[29] >> 6, 2);
-        assert_eq!(crypto.keys[0].tx_pn, 0);
-        assert_eq!(crypto.keys[5].tx_pn, 1);
+        assert_eq!(crypto.slot(0).tx_pn, 0);
+        assert_eq!(crypto.slot(5).tx_pn, 1);
         for (id, key) in [(1, [0x11; 16]), (2, [0x22; 16])] {
             let mut frame = sealed_rx_frame([0xff; 6], id, &key);
             assert_eq!(decrypt_rx_frame(&mut crypto, &mut frame, 0), Ok(true));
@@ -1523,7 +1525,10 @@ mod tests {
             Some([0x33; 16])
         );
         crypto.remove_key(5);
-        assert_eq!(crypto.tx_key(0, &[0xff; 6]).map(|key| key.key_id), Some(1));
+        assert_eq!(
+            crypto.tx_key(0, &[0xff; 6]).map(|key| key.key_id()),
+            Some(1)
+        );
     }
 
     #[test]
@@ -1544,8 +1549,8 @@ mod tests {
         let mut crypto = Crypto::new();
         install_group_key(&mut crypto, 0, 5, 2, [0x22; 16]);
         install_group_key(&mut crypto, 0, 0, 1, [0x11; 16]);
-        crypto.keys[0].tx_pn = 42;
-        crypto.keys[5].tx_pn = 17;
+        crypto.slot(0).tx_pn = 42;
+        crypto.slot(5).tx_pn = 17;
         // RESET preserves the table; cw1200_upload_keys walks low to high.
         for (slot, id, key) in [(0, 1, [0x11; 16]), (5, 2, [0x22; 16])] {
             install_group_key(&mut crypto, 0, slot, id, key);
@@ -1555,7 +1560,7 @@ mod tests {
         crypto.encrypt_now(&mut frame, 0).unwrap();
         assert_eq!(frame[29] >> 6, 1);
         assert_eq!(tx_frame_packet_number(&frame), Some(43));
-        assert_eq!(crypto.keys[5].tx_pn, 17);
+        assert_eq!(crypto.slot(5).tx_pn, 17);
         // Re-uploading an old key must not undo fail-closed selection either.
         crypto.remove_key(0);
         install_group_key(&mut crypto, 0, 5, 2, [0x22; 16]);
@@ -1573,29 +1578,37 @@ mod tests {
         install_group_key(&mut crypto, 0, 0, 1, [0x11; 16]);
         install_group_key(&mut crypto, 0, 1, 2, [0x22; 16]);
         install_group_key(&mut crypto, 1, 2, 3, [0x33; 16]);
-        assert_eq!(crypto.tx_key(0, &[0xff; 6]).map(|key| key.key_id), Some(2));
-        assert_eq!(crypto.tx_key(1, &[0xff; 6]).map(|key| key.key_id), Some(3));
+        assert_eq!(
+            crypto.tx_key(0, &[0xff; 6]).map(|key| key.key_id()),
+            Some(2)
+        );
+        assert_eq!(
+            crypto.tx_key(1, &[0xff; 6]).map(|key| key.key_id()),
+            Some(3)
+        );
         crypto.remove_key(1);
         assert!(crypto.tx_key(0, &[0xff; 6]).is_none());
         assert_eq!(
             crypto.rx_key(0, &[0x02; 6], 1, true).map(|key| key.key),
             Some([0x11; 16])
         );
-        assert_eq!(crypto.tx_key(1, &[0xff; 6]).map(|key| key.key_id), Some(3));
+        assert_eq!(
+            crypto.tx_key(1, &[0xff; 6]).map(|key| key.key_id()),
+            Some(3)
+        );
     }
 
     #[test]
     fn rx_does_not_fall_back_to_the_other_key_class() {
-        for (key_type, receiver) in [(AES_GROUP, [0x06; 6]), (AES_PAIRWISE, [0xff; 6])] {
+        for (key, receiver) in [
+            (group(0, [0x11; 16]), [0x06; 6]),
+            (pairwise([0x02; 6], [0x11; 16]), [0xff; 6]),
+        ] {
             let mut crypto = Crypto::new();
-            crypto.keys[0] = KeyRecord {
-                active: true,
-                key_type,
+            crypto.keys[0] = Some(KeyRecord {
                 generation: 1,
-                peer: [0x02; 6],
-                key: [0x11; 16],
-                ..KeyRecord::EMPTY
-            };
+                ..key
+            });
             let mut frame = sealed_rx_frame(receiver, 0, &[0x11; 16]);
             assert_eq!(
                 decrypt_rx_frame(&mut crypto, &mut frame, 0),
