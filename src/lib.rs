@@ -63,5 +63,7 @@ pub(crate) mod rx_model;
 pub mod rx_reorder;
 pub mod scan;
 pub mod tx;
+#[cfg(test)]
+mod untrusted_input;
 pub mod vif;
 pub mod wsm;
