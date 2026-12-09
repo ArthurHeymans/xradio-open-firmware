@@ -75,19 +75,39 @@ enum ActiveProbePhase {
     Failed,
 }
 
+/// Where a scan is, from START_SCAN to its completion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScanPhase {
+    /// No scan: START_SCAN may begin one.
+    Idle,
+    /// Tuning to and dwelling on the requested channels.
+    Channels,
+    /// Tuning back to the joined interface's channel.
+    Returning { interface: u8 },
+    /// Stopping the radio after an unjoined active scan.
+    Stopping(Stop),
+}
+
+/// The steps of stopping the radio, in order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stop {
+    /// Waiting for probe TX and host transfers to finish.
+    Quiesce,
+    /// Waiting for the receive path to drain, until `deadline`.
+    DrainRx { deadline: u32 },
+    /// Discarding what is left in the RX FIFO.
+    DrainFifo,
+}
+
 /// The scan the host asked for, from START_SCAN to its completion.
 pub struct Scan {
-    active: bool,
+    phase: ScanPhase,
     completion_delay: u8,
     hardware_tune_pending: bool,
     hardware_status: u32,
     current_channel_index: u8,
     dwell_deadline: u32,
     transition: ChannelTransitionScheduler,
-    finish_state: u8,
-    /// The joined interface the scan is tuning back to.
-    returning: Option<u8>,
-    finish_deadline: u32,
     if_id: u8,
     band: u8,
     scan_type: u8,
@@ -119,16 +139,13 @@ impl Default for Scan {
 impl Scan {
     pub const fn new() -> Self {
         Self {
-            active: false,
+            phase: ScanPhase::Idle,
             completion_delay: 0,
             hardware_tune_pending: false,
             hardware_status: 0,
             current_channel_index: 0,
             dwell_deadline: 0,
             transition: ChannelTransitionScheduler::new(),
-            finish_state: 0,
-            returning: None,
-            finish_deadline: 0,
             if_id: 0,
             band: 0,
             scan_type: 0,
@@ -159,7 +176,7 @@ impl Scan {
     /// STOP_SCAN: finish after the channel being scanned; the completion
     /// indication follows as usual.
     pub fn request_stop(&mut self) {
-        if self.active {
+        if self.phase != ScanPhase::Idle {
             self.num_channels = self
                 .num_channels
                 .min(self.current_channel_index.wrapping_add(1));
@@ -179,7 +196,7 @@ impl Scan {
             return Err(ScanError::TooManySsids);
         }
 
-        if self.active {
+        if self.phase != ScanPhase::Idle {
             return Err(ScanError::Busy);
         }
 
@@ -236,14 +253,11 @@ impl Scan {
         }
 
         self.completion_delay = 0;
-        self.returning = None;
         self.hardware_tune_pending = request.num_channels != 0;
         self.hardware_status = 0;
         self.current_channel_index = 0;
         self.dwell_deadline = 0;
         self.transition = ChannelTransitionScheduler::new();
-        self.finish_state = 0;
-        self.finish_deadline = 0;
         self.probe_publication_budget = self.channel_probe_budget();
         self.probe_deadline = 0;
         self.probe_generation = self.probe_generation.wrapping_add(1);
@@ -257,58 +271,56 @@ impl Scan {
         self.probe_round = 0;
         self.probe_ssid_index = 0;
         self.probe_last_status = 0;
-        self.active = true;
+        self.phase = ScanPhase::Channels;
         Ok(())
     }
 
+    /// One step of stopping the radio; the next step, or `None` once it
+    /// has stopped.
     #[cfg(target_arch = "arm")]
-    fn service_unjoined_scan_finish(
-        &mut self,
+    fn stop_radio(
+        &self,
+        stop: Stop,
         engine: &crate::tx::TxEngine,
         radio: &mut crate::radio::Radio,
-    ) -> bool {
-        match self.finish_state {
-            0 => false,
-            1 => {
+    ) -> Option<Stop> {
+        match stop {
+            Stop::Quiesce => {
                 if !crate::tx::probe_runtime_quiescent(engine) || radio.host_transfer_outstanding()
                 {
-                    return false;
+                    return Some(stop);
                 }
                 crate::mac::begin_unjoined_scan_radio_stop();
                 crate::phy::begin_scan_stop_rx_disable();
-                self.finish_deadline = crate::platform::timer_now().wrapping_add(0x0040_0000);
-                self.finish_state = 2;
-                false
+                Some(Stop::DrainRx {
+                    deadline: crate::platform::timer_now().wrapping_add(0x0040_0000),
+                })
             }
-            2 => {
+            Stop::DrainRx { deadline } => {
                 if !crate::phy::scan_stop_rx_hardware_drained() {
-                    if (crate::platform::timer_now().wrapping_sub(self.finish_deadline) as i32) >= 0
-                    {
+                    if (crate::platform::timer_now().wrapping_sub(deadline) as i32) >= 0 {
                         crate::tx::fatal_scan_stop_timeout();
                     }
-                    return false;
+                    return Some(stop);
                 }
                 crate::tx::stop_phy_operation_7();
                 crate::phy::start_scan_stop_calibration_state();
-                self.finish_state = 3;
-                false
+                Some(Stop::DrainFifo)
             }
-            3 => {
+            Stop::DrainFifo => {
                 if !radio.fifo_quiescent() {
                     let index = usize::from(self.num_channels.saturating_sub(1));
                     radio.discard_one_idle(self.channels[index].number);
-                    return false;
+                    return Some(stop);
                 }
                 crate::mac::finish_unjoined_scan_radio_stop();
-                self.finish_state = 4;
-                true
+                None
             }
-            _ => true,
         }
     }
 
     fn publish_scan_completion(&mut self) -> Option<ScanCompletion> {
-        self.active = false;
+        self.phase = ScanPhase::Idle;
         Some(ScanCompletion {
             status: self.hardware_status,
             psm: 0,
@@ -324,30 +336,34 @@ impl Scan {
     ) -> Option<ScanCompletion> {
         #[cfg(not(target_arch = "arm"))]
         let _ = (engine, radio);
-        if !self.active {
-            return None;
-        }
-
-        #[cfg(target_arch = "arm")]
-        if let Some(interface) = self.returning {
-            match self.transition.service(crate::platform::timer_now()) {
-                Ok(None) => return None,
-                Ok(Some(_)) => {}
-                Err(_) => self.hardware_status = 1,
+        match self.phase {
+            ScanPhase::Idle => return None,
+            ScanPhase::Channels => {}
+            #[cfg(target_arch = "arm")]
+            ScanPhase::Returning { interface } => {
+                match self.transition.service(crate::platform::timer_now()) {
+                    Ok(None) => return None,
+                    Ok(Some(_)) => {}
+                    Err(_) => self.hardware_status = 1,
+                }
+                if !crate::join::return_from_scan(interface) {
+                    self.hardware_status = 1;
+                }
+                return self.publish_scan_completion();
             }
-            self.returning = None;
-            if !crate::join::return_from_scan(interface) {
-                self.hardware_status = 1;
+            #[cfg(target_arch = "arm")]
+            ScanPhase::Stopping(stop) => {
+                return match self.stop_radio(stop, engine, radio) {
+                    Some(next) => {
+                        self.phase = ScanPhase::Stopping(next);
+                        None
+                    }
+                    None => self.publish_scan_completion(),
+                };
             }
-            return self.publish_scan_completion();
-        }
-
-        #[cfg(target_arch = "arm")]
-        if self.finish_state != 0 {
-            if !self.service_unjoined_scan_finish(engine, radio) {
-                return None;
-            }
-            return self.publish_scan_completion();
+            // Only the ARM build leaves the channels.
+            #[cfg(not(target_arch = "arm"))]
+            ScanPhase::Returning { .. } | ScanPhase::Stopping(_) => return None,
         }
 
         #[cfg(target_arch = "arm")]
@@ -443,7 +459,7 @@ impl Scan {
             match self.transition.start(channel, 100_000) {
                 Ok(()) => {
                     self.transition.arm_settle(crate::platform::timer_now());
-                    self.returning = Some(interface);
+                    self.phase = ScanPhase::Returning { interface };
                     return None;
                 }
                 Err(_) => {
@@ -455,7 +471,7 @@ impl Scan {
 
         #[cfg(target_arch = "arm")]
         if self.num_probes != 0 && self.hardware_status == 0 {
-            self.finish_state = 1;
+            self.phase = ScanPhase::Stopping(Stop::Quiesce);
             return None;
         }
 
@@ -467,11 +483,10 @@ impl Scan {
     /// hardware (tuning, settling, stopping the radio) or waits for a probe
     /// to go out.
     pub fn wake_in(&self, now: u32) -> Option<u32> {
-        if !self.active && self.returning.is_none() {
+        if self.phase == ScanPhase::Idle {
             return None;
         }
-        let dwelling = self.returning.is_none()
-            && self.finish_state == 0
+        let dwelling = self.phase == ScanPhase::Channels
             && self.hardware_status == 0
             && self.transition.is_idle()
             && !self.hardware_tune_pending
@@ -495,11 +510,11 @@ impl Scan {
     }
 
     pub fn active_interface(&self) -> Option<u8> {
-        self.active.then_some(self.if_id)
+        (self.phase != ScanPhase::Idle).then_some(self.if_id)
     }
 
     pub fn active_channel(&self) -> Option<u16> {
-        (self.active
+        (self.phase == ScanPhase::Channels
             && self.hardware_status == 0
             && !self.hardware_tune_pending
             && self.transition.is_idle()
@@ -510,7 +525,7 @@ impl Scan {
     /// Claims the next probe opportunity for the current channel. An opportunity
     /// is visible only after tuning, RX enable, and the scheduled probe delay.
     fn claim_probe_opportunity_at(&mut self, now: u32) -> Option<ProbeOpportunity> {
-        if !self.active
+        if self.phase != ScanPhase::Channels
             || self.hardware_status != 0
             || self.hardware_tune_pending
             || !self.transition.is_idle()
@@ -740,7 +755,7 @@ mod tests {
         let engine = crate::tx::TxEngine::new();
         let mut radio = crate::radio::Radio::new();
         let mut scan = Scan::new();
-        scan.active = true;
+        scan.phase = ScanPhase::Channels;
         scan.num_channels = 2;
         scan.num_probes = 2;
         scan.num_ssids = 1;
@@ -759,7 +774,7 @@ mod tests {
     #[test]
     fn deferred_probe_is_claimed_again() {
         let mut scan = Scan::new();
-        scan.active = true;
+        scan.phase = ScanPhase::Channels;
         scan.num_channels = 1;
         scan.channels[0].number = 13;
         scan.num_probes = 2;
@@ -781,7 +796,7 @@ mod tests {
     #[test]
     fn active_probe_state_serializes_requested_publications() {
         let mut storage = Scan::new();
-        storage.active = true;
+        storage.phase = ScanPhase::Channels;
         storage.if_id = 1;
         storage.num_channels = 1;
         storage.channels[0].number = 1;
