@@ -132,7 +132,7 @@ pub struct SingleProbeMacBackend {
 
 #[cfg(target_arch = "arm")]
 impl SingleProbeMacBackend {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             retry: [BoundedSingleTxRetry::new(); 16],
             mismatch: [0; 4],
@@ -203,7 +203,7 @@ impl SingleProbeMacBackend {
         let current = mmio.read(descriptor + 4);
         mmio.write(
             descriptor + 4,
-            (u32::from(random) & 0x0fff) * 0x400 | (current & 0x01ff),
+            ((u32::from(random) & 0x0fff) * 0x400) | (current & 0x01ff),
         );
     }
 

@@ -59,6 +59,7 @@ impl AccessPoint {
 
     /// START: become an access point on `interface`.
     #[cfg(target_arch = "arm")]
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
         engine: &crate::tx::TxEngine,
@@ -215,7 +216,7 @@ fn load_beacon(interface: u8, buffer: u32, template: &[u8]) -> bool {
         return false;
     }
     crate::tx::copy_to_packet_ram(buffer, frame);
-    let sequence_slot = (crate::mac::low_mac().pas(interface).slot_bits.get() & 1) as u8;
+    let sequence_slot = crate::mac::low_mac().pas(interface).slot_bits.get() & 1;
     crate::mac::build_beacon_descriptor(
         buffer,
         frame.len() as u16,

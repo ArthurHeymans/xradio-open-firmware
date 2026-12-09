@@ -207,7 +207,7 @@ impl Scan {
         self.num_probes = request.num_probes;
         self.probe_delay = request.probe_delay;
         self.num_channels = request.num_channels;
-        for index in 0..num_channels {
+        for (index, slot) in self.channels.iter_mut().enumerate().take(num_channels) {
             let mut channel: RetainedScanChannel = request
                 .channel(index)
                 .map(Into::into)
@@ -224,7 +224,7 @@ impl Scan {
                     channel.max_channel_time = channel.max_channel_time.max(120);
                 }
             }
-            self.channels[index] = channel;
+            *slot = channel;
         }
 
         self.num_ssids = request.num_ssids;

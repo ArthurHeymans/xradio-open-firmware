@@ -5,6 +5,10 @@ use core::ptr::{read_volatile, write_volatile};
 
 pub const FIFO_SIZE: u32 = 0x8000;
 
+/// The host's image was refused; the control block's status word says why.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rejected;
+
 unsafe extern "C" {
     static __download_fifo_base: u8;
     static __download_control_base: u8;
@@ -96,14 +100,14 @@ struct DownloadStream<'a> {
 }
 
 impl DownloadStream<'_> {
-    fn read_word(&mut self) -> Result<u32, ()> {
+    fn read_word(&mut self) -> Result<u32, Rejected> {
         let Some(next_position) = self.position.checked_add(4) else {
             unsafe { write_volatile(&mut self.control.status, STATUS_BAD_FORMAT) };
-            return Err(());
+            return Err(Rejected);
         };
         if next_position > self.size {
             unsafe { write_volatile(&mut self.control.status, STATUS_BAD_FORMAT) };
-            return Err(());
+            return Err(Rejected);
         }
         loop {
             let put = unsafe { read_volatile(&self.control.put) };
@@ -124,7 +128,7 @@ impl DownloadStream<'_> {
         Ok(word)
     }
 
-    fn copy_words(&mut self, destination: usize, length: usize) -> Result<(), ()> {
+    fn copy_words(&mut self, destination: usize, length: usize) -> Result<(), Rejected> {
         for offset in (0..length).step_by(4) {
             let word = self.read_word()?;
             unsafe { ((destination + offset) as *mut u32).write_volatile(word) };
@@ -161,14 +165,14 @@ impl Control {
         }
     }
 
-    pub fn copy_image(&mut self, size: u32) -> Result<(), ()> {
+    pub fn copy_image(&mut self, size: u32) -> Result<(), Rejected> {
         self.copy_image_to(size, MAIN_IMAGE_BASE)
     }
 
-    pub fn copy_image_to(&mut self, size: u32, destination_base: usize) -> Result<(), ()> {
+    pub fn copy_image_to(&mut self, size: u32, destination_base: usize) -> Result<(), Rejected> {
         if size == 0 || size > 0x0010_0000 {
             unsafe { write_volatile(&mut self.status, STATUS_BAD_SIZE) };
-            return Err(());
+            return Err(Rejected);
         }
 
         let mut copied = 0;
@@ -203,10 +207,10 @@ impl Control {
     /// Load a compact multi-region image using the vendor copy/fill section
     /// vocabulary. Only the observed ITCM, DTCM, and high-support windows are
     /// writable, and the stream must end exactly at a type-4 entry record.
-    pub fn load_sectioned_image(&mut self, size: u32) -> Result<usize, ()> {
+    pub fn load_sectioned_image(&mut self, size: u32) -> Result<usize, Rejected> {
         if !(16..=0x0010_0000).contains(&size) || size & 3 != 0 {
             unsafe { write_volatile(&mut self.status, STATUS_BAD_SIZE) };
-            return Err(());
+            return Err(Rejected);
         }
 
         let mut stream = DownloadStream {
@@ -216,7 +220,7 @@ impl Control {
         };
         if stream.read_word()? != SECTIONED_MAGIC {
             unsafe { write_volatile(&mut stream.control.status, STATUS_BAD_FORMAT) };
-            return Err(());
+            return Err(Rejected);
         }
 
         loop {
@@ -227,7 +231,7 @@ impl Control {
                     let length = stream.read_word()? as usize;
                     if !section_destination_allowed(destination, length) {
                         unsafe { write_volatile(&mut stream.control.status, STATUS_BAD_FORMAT) };
-                        return Err(());
+                        return Err(Rejected);
                     }
                     stream.copy_words(destination, length)?;
                 }
@@ -237,7 +241,7 @@ impl Control {
                     let length = stream.read_word()? as usize;
                     if value != 0 || !section_destination_allowed(destination, length) {
                         unsafe { write_volatile(&mut stream.control.status, STATUS_BAD_FORMAT) };
-                        return Err(());
+                        return Err(Rejected);
                     }
                     for offset in (0..length).step_by(4) {
                         unsafe { ((destination + offset) as *mut u32).write_volatile(0) };
@@ -248,14 +252,14 @@ impl Control {
                     let _trailer = stream.read_word()?;
                     if stream.position != size || !section_entry_allowed(entry) {
                         unsafe { write_volatile(&mut stream.control.status, STATUS_BAD_FORMAT) };
-                        return Err(());
+                        return Err(Rejected);
                     }
                     unsafe { write_volatile(&mut stream.control.status, STATUS_SUCCESS) };
                     return Ok(entry);
                 }
                 _ => {
                     unsafe { write_volatile(&mut stream.control.status, STATUS_BAD_FORMAT) };
-                    return Err(());
+                    return Err(Rejected);
                 }
             }
         }
@@ -268,10 +272,10 @@ impl Control {
         first_size: u32,
         first_base: usize,
         second_base: usize,
-    ) -> Result<(), ()> {
+    ) -> Result<(), Rejected> {
         if size == 0 || size > 0x0010_0000 || first_size == 0 || first_size & 3 != 0 {
             unsafe { write_volatile(&mut self.status, STATUS_BAD_SIZE) };
-            return Err(());
+            return Err(Rejected);
         }
 
         let mut copied = 0;

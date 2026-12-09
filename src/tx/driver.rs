@@ -479,6 +479,9 @@ impl HostTxDriver {
     /// Publish up to four ready PAS contexts onto a pipe without a retained
     /// runtime owner. The batch is staged into consecutive slots of one pipe
     /// and crosses the MAC trigger boundary once.
+    // Positions index the plan, the reserved members and the published
+    // members together; iterator chains here cost `kmain` stack.
+    #[allow(clippy::needless_range_loop)]
     fn publish_ready_batch(&mut self, engine: &mut tx::TxEngine, owners: tx::Class0RuntimeOwners) {
         // Context indices are reusable storage, not transmission order: walk
         // the PAS ring so the head and every batch member keep FIFO order.
@@ -549,10 +552,10 @@ impl HostTxDriver {
         };
 
         if !self.scheduler_phy_started_this_pass {
-            let _ = tx::start_phy_operation_1();
+            tx::start_phy_operation_1();
             self.scheduler_phy_started_this_pass = true;
         }
-        let first_reservation = match { tx::reserve_non_aggregate_scheduler(&mut first, engine) } {
+        let first_reservation = match tx::reserve_non_aggregate_scheduler(&mut first, engine) {
             Ok(reservation) => reservation,
             Err(tx::SchedulerReserveError::Expired) => {
                 if tx::reject_unscheduled_pas(&mut first).is_ok() {
@@ -620,15 +623,13 @@ impl HostTxDriver {
             else {
                 crate::halt_always!();
             };
-            let reservation = match {
-                tx::reserve_non_aggregate_scheduler_in_batch(
-                    &mut retained_member,
-                    pipe,
-                    slot,
-                    position as u8,
-                    engine,
-                )
-            } {
+            let reservation = match tx::reserve_non_aggregate_scheduler_in_batch(
+                &mut retained_member,
+                pipe,
+                slot,
+                position as u8,
+                engine,
+            ) {
                 Ok(reservation) => reservation,
                 Err(_) => {
                     self.states[index] = Some(HostTxState::Owned {
@@ -808,7 +809,7 @@ impl HostTxDriver {
             return false;
         }
         if !self.scheduler_phy_started_this_pass {
-            let _ = tx::start_phy_operation_1();
+            tx::start_phy_operation_1();
             self.scheduler_phy_started_this_pass = true;
         }
         let Ok(slot) = tx::aggregate::publish_aggregate(engine, &ids[..count], pipe, selector)
@@ -911,10 +912,10 @@ impl HostTxDriver {
                     if !self.scheduler_phy_started_this_pass {
                         // Vendor starts PHY command 1 once before each
                         // non-empty scheduler pass.
-                        let _ = tx::start_phy_operation_1();
+                        tx::start_phy_operation_1();
                         self.scheduler_phy_started_this_pass = true;
                     }
-                    match { tx::reserve_non_aggregate_scheduler(&mut retained, engine) } {
+                    match tx::reserve_non_aggregate_scheduler(&mut retained, engine) {
                         Ok(reservation) => {
                             let pipe = reservation.pipe();
                             let slot = reservation.slot();

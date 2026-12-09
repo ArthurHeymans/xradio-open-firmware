@@ -312,12 +312,12 @@ fn fill_fallbacks(mut basic: u32) -> [u8; 22] {
     }
     let mut result = [0_u8; 22];
     let mut fallback = 0_u8;
-    for rate in 0..14 {
+    for (rate, slot) in result.iter_mut().enumerate().take(14) {
         if 0x003f_ffcf & (1_u32 << rate) != 0 {
             if basic & (1_u32 << rate) != 0 {
                 fallback = rate as u8;
             }
-            result[rate] = fallback;
+            *slot = fallback;
         }
     }
     fallback = 6;
@@ -884,8 +884,7 @@ fn rebuild_pipe_state() {
         write_u32(base + 0x10, packet_ram::TX_COMMAND_SIZE as u32);
         write_u32(base + 0x14, 1);
     }
-    for index in 0..4 {
-        let descriptor = descriptors[index];
+    for (index, descriptor) in descriptors.into_iter().enumerate() {
         let slot = ((read_u32(descriptor + 0x20) & 0x07ff_ffff) >> 24) as u8;
         crate::tx::pipes().reset(index as u8, slot, descriptor as u32);
     }

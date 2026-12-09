@@ -4,7 +4,6 @@ use core::cell::Cell;
 use super::*;
 
 /// State of the backoff random generator.
-
 pub(crate) static RETRY_RANDOM_STATE: Global<Cell<u32>> = Global::new(Cell::new(0x1234_5678));
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

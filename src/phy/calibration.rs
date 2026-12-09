@@ -1173,6 +1173,7 @@ where
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_dynamic_iq_averaged_search<F>(
     initial: [i32; 4],
     seed: [i32; 4],
@@ -1849,6 +1850,7 @@ pub fn execute_dynamic_iq_hardware_stage(
 ///
 /// The dynamic-IQ band snapshot must already be active and all referenced
 /// MAC/PHY registers must be accessible.
+#[allow(clippy::too_many_arguments)]
 pub fn run_dynamic_iq_hardware_search(
     initial: [i32; 4],
     seed: [i32; 4],

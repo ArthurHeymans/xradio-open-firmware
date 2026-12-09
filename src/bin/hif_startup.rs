@@ -40,6 +40,7 @@ impl<T> SingleBootCell<T> {
 
     /// # Safety
     /// This may be called only once for each cell during one firmware boot.
+    #[allow(clippy::mut_from_ref)]
     unsafe fn init_with(&'static self, value: impl FnOnce() -> T) -> &'static mut T {
         unsafe { (&mut *self.0.get()).write(value()) }
     }
@@ -58,6 +59,7 @@ impl<T> BootValue<T> {
 
     /// # Safety
     /// This may be called only once during one firmware boot.
+    #[allow(clippy::mut_from_ref)]
     unsafe fn take(&'static self) -> &'static mut T {
         unsafe { &mut *self.0.get() }
     }

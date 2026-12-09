@@ -90,17 +90,16 @@ impl RatePolicies {
             return Err(InstallError::InvalidLength);
         }
 
-        if data[4..]
-            .chunks_exact(POLICY_SIZE)
+        let (entries, _) = data[4..].as_chunks::<POLICY_SIZE>();
+        if entries
+            .iter()
             .any(|entry| usize::from(entry[0]) >= POLICY_COUNT)
         {
             return Err(InstallError::InvalidIndex);
         }
 
-        for entry in data[4..].chunks_exact(POLICY_SIZE) {
-            let index = usize::from(entry[0]);
-            let mut bytes = [0_u8; POLICY_SIZE];
-            bytes.copy_from_slice(entry);
+        for &bytes in entries {
+            let index = usize::from(bytes[0]);
             self.entries[index] = Some(TxRatePolicy { bytes });
         }
         Ok(())

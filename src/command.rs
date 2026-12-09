@@ -81,7 +81,7 @@ fn encode_read_mib(
         .failed_self_test()
         .unwrap_or_else(crate::counters::snapshot);
     let mut data = [0_u8; crate::counters::WORDS * 4];
-    for (chunk, value) in data.chunks_exact_mut(4).zip(values) {
+    for (chunk, value) in data.as_chunks_mut::<4>().0.iter_mut().zip(values) {
         chunk.copy_from_slice(&value.to_le_bytes());
     }
     encode_read_mib_data_response(0, mib_id, &data, output)

@@ -175,7 +175,7 @@ impl ThresholdTable {
     };
 
     fn parse(element: &[u8]) -> Option<Self> {
-        if element.len() < 2 || (element.len() - 2) % 4 != 0 {
+        if element.len() < 2 || !(element.len() - 2).is_multiple_of(4) {
             return None;
         }
         let mut table = Self {
@@ -183,7 +183,11 @@ impl ThresholdTable {
             default: i16::from_le_bytes([element[0], element[1]]),
             ..Self::ZERO
         };
-        for (slot, record) in table.records.iter_mut().zip(element[2..].chunks_exact(4)) {
+        for (slot, record) in table
+            .records
+            .iter_mut()
+            .zip(element[2..].as_chunks::<4>().0)
+        {
             *slot = (
                 u16::from_le_bytes([record[0], record[1]]),
                 i16::from_le_bytes([record[2], record[3]]),
@@ -270,8 +274,10 @@ impl SddCalibration {
     pub fn apply(&mut self, sdd: &[u8]) {
         let element = |id| sdd_element(sdd, id);
         fn halfwords(data: &[u8]) -> impl Iterator<Item = i16> + '_ {
-            data.chunks_exact(2)
-                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            data.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| i16::from_le_bytes(pair))
         }
         // Single values and pairs need the whole element; per-rate tables copy
         // as many entries as the element holds.
