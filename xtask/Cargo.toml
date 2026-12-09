@@ -10,3 +10,5 @@ object = { version = "0.37.3", default-features = false, features = ["read_core"
 unarm = { version = "2.3", default-features = false, features = ["arm", "thumb", "v5te"] }
 rustc-demangle = "0.1"
 syn = { version = "2", features = ["full", "visit"] }
+html5gum = "0.9.2"
+regex = "1.13.2"
