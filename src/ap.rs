@@ -67,21 +67,16 @@ impl AccessPoint {
         radio: &mut crate::radio::Radio,
         scanning: bool,
         station_id: Option<[u8; 6]>,
-        interface: u8,
+        interface: crate::vif::Interface,
         request: &crate::wsm::StartRequest<'_>,
     ) -> Result<(), ApError> {
-        // P2P group owners (1) are not supported, and listen mode (2) is
-        // `join::listen`; refusing them leaves a running access point alone.
-        if request.mode != 0 || request.band != 0 {
-            return Err(ApError::Join(crate::join::JoinError::Unsupported));
-        }
         self.stop();
         crate::join::activate_ap(
             engine, crypto, radio, scanning, station_id, interface, request,
         )
         .map_err(ApError::Join)?;
         self.bss = Some(Bss {
-            interface,
+            interface: interface.index(),
             interval_us: u64::from(request.beacon_interval.max(1)) * 1024,
             beacon_buffer: None,
             armed: None,

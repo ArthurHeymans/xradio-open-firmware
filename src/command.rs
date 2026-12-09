@@ -13,8 +13,8 @@ use crate::scan;
 use crate::tx;
 use crate::vif;
 use crate::wsm::{
-    ConfigurationRequest, Request, STATUS_FAILURE, TxConfirmFormat, TxPowerRange, TxRequest,
-    encode_configuration_response, encode_join_response, encode_read_mib_data_response,
+    ConfigurationRequest, Request, STATUS_FAILURE, StartMode, TxConfirmFormat, TxPowerRange,
+    TxRequest, encode_configuration_response, encode_join_response, encode_read_mib_data_response,
     encode_read_mib_response, encode_status_response, encode_tx_confirm,
 };
 
@@ -266,7 +266,8 @@ fn dispatch_single_request(
     let confirm_format = configuration.tx_confirm_format();
     let request_id = request.id;
     // The host driver's only interface.
-    let request_if_id = 0;
+    let interface = vif::Interface::Zero;
+    let request_if_id = interface.index();
     let request_link_id = request.link_id;
     let mut request_buffer = Some(request.buffer);
     let request_payload = request_buffer
@@ -379,7 +380,7 @@ fn dispatch_single_request(
                         power_save.reset();
                         host_tx_driver.reset(crypto);
                         beacons.reset();
-                        if join::reset(events, crypto, radio, request_if_id) {
+                        if join::reset(events, crypto, radio, interface) {
                             0
                         } else {
                             STATUS_FAILURE
@@ -441,7 +442,7 @@ fn dispatch_single_request(
                         radio,
                         scan.active_interface().is_some(),
                         configuration.station_id(),
-                        request_if_id,
+                        interface,
                         &join_request,
                     )
                     .map(|_| beacons.join(join_request.beacon_interval))
@@ -523,19 +524,20 @@ fn dispatch_single_request(
                     .ok()
                     .and_then(|request| {
                         let scanning = scan.active_interface().is_some();
-                        if request.mode == 2 {
-                            return join::listen(events, scanning, request_if_id, &request).ok();
+                        match request.mode {
+                            StartMode::Listen => join::listen(events, scanning, &request).ok(),
+                            StartMode::AccessPoint => ap
+                                .start(
+                                    events,
+                                    crypto,
+                                    radio,
+                                    scanning,
+                                    configuration.station_id(),
+                                    interface,
+                                    &request,
+                                )
+                                .ok(),
                         }
-                        ap.start(
-                            events,
-                            crypto,
-                            radio,
-                            scanning,
-                            configuration.station_id(),
-                            request_if_id,
-                            &request,
-                        )
-                        .ok()
                     })
                     .map_or(STATUS_FAILURE, |()| 0);
                 status_response(status, output)

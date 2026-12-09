@@ -6,6 +6,32 @@ use core::cell::Cell;
 
 pub const VIF_COUNT: usize = 3;
 
+/// An operating interface. The scan's synthetic record 2 is not one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Interface {
+    Zero,
+    One,
+}
+
+impl Interface {
+    pub const fn index(self) -> u8 {
+        self as u8
+    }
+
+    #[cfg(target_arch = "arm")]
+    const fn other(self) -> Self {
+        match self {
+            Self::Zero => Self::One,
+            Self::One => Self::Zero,
+        }
+    }
+
+    #[cfg(target_arch = "arm")]
+    fn record(self) -> &'static Vif {
+        &VIFS.records[self as usize]
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct VifState {
     pub mode: u8,
@@ -418,15 +444,9 @@ fn deactivate_record(vif: &Vif) {
 }
 
 #[cfg(target_arch = "arm")]
-pub fn join_gate(interface: u8, channel: u16) -> Result<(), JoinStateError> {
-    if !is_operating_interface(interface) {
-        return Err(JoinStateError::InvalidInterface);
-    }
-    let conflict = (0..2)
-        .filter(|&other| other != interface)
-        .filter_map(vif)
-        .any(|other| other.active.get() != 0 && other.channel.get() != channel);
-    if conflict {
+pub fn join_gate(interface: Interface, channel: u16) -> Result<(), JoinStateError> {
+    let other = interface.other().record();
+    if other.active.get() != 0 && other.channel.get() != channel {
         Err(JoinStateError::ChannelConflict)
     } else {
         Ok(())
@@ -437,16 +457,10 @@ pub fn join_gate(interface: u8, channel: u16) -> Result<(), JoinStateError> {
 /// is published last so scan finish cannot observe a partially built VIF.
 #[cfg(target_arch = "arm")]
 pub fn activate_sta(
-    interface: u8,
+    interface: Interface,
     request: &crate::wsm::JoinRequest<'_>,
     own_mac: [u8; 6],
 ) -> Result<(), JoinStateError> {
-    if !is_operating_interface(interface) {
-        return Err(JoinStateError::InvalidInterface);
-    }
-    let Some(record) = vif(interface) else {
-        return Err(JoinStateError::InvalidInterface);
-    };
     let parameters = RecordParameters {
         role: Role::Station,
         band: request.band,
@@ -457,39 +471,33 @@ pub fn activate_sta(
         bssid: request.bssid,
         channel: request.channel_number,
     };
-    activate(interface, record, &parameters, own_mac)
+    activate(interface, &parameters, own_mac)
 }
 
 /// START: `interface` becomes an access point whose BSSID is its own
 /// address. It accepts frames on every link until stations are mapped.
 #[cfg(target_arch = "arm")]
 pub fn activate_ap(
-    interface: u8,
+    interface: Interface,
     request: &crate::wsm::StartRequest<'_>,
     own_mac: [u8; 6],
 ) -> Result<(), JoinStateError> {
-    if !is_operating_interface(interface) {
-        return Err(JoinStateError::InvalidInterface);
-    }
-    let Some(record) = vif(interface) else {
-        return Err(JoinStateError::InvalidInterface);
-    };
     let parameters = RecordParameters {
         role: Role::AccessPoint,
-        band: request.band,
+        // START parses 2.4 GHz only.
+        band: 0,
         preamble_type: request.preamble_type,
         basic_rates: request.basic_rate_set,
         control_bits: 1,
         bssid: own_mac,
         channel: request.channel_number,
     };
-    activate(interface, record, &parameters, own_mac)
+    activate(interface, &parameters, own_mac)
 }
 
 #[cfg(target_arch = "arm")]
 fn activate(
-    interface: u8,
-    record: &Vif,
+    interface: Interface,
     parameters: &RecordParameters,
     own_mac: [u8; 6],
 ) -> Result<(), JoinStateError> {
@@ -501,15 +509,16 @@ fn activate(
     // Preliminary preparation is deliberately non-final. A busy radio owner
     // may leave these defaults, but cannot publish an operating VIF, effective
     // links, or activity state.
+    let record = interface.record();
     prepare_record(record, parameters, own_mac, basic_rates);
     publish_join_pas(
         crate::mac::low_mac(),
-        interface,
+        interface.index(),
         parameters.role,
         basic_rates,
         &own_mac,
     );
-    if !acquire_radio(&VIFS, interface) {
+    if !acquire_radio(&VIFS, interface.index()) {
         return Err(JoinStateError::Busy);
     }
     publish_sta(record);
@@ -519,19 +528,12 @@ fn activate(
 
 /// Inactive publication used by RESET and failed JOIN rollback.
 #[cfg(target_arch = "arm")]
-pub fn teardown(interface: u8) -> bool {
-    if !is_operating_interface(interface) {
-        return false;
-    }
-    let Some(record) = vif(interface) else {
-        return false;
-    };
-    deactivate_record(record);
-    if VIFS.radio_owner.get() == Some(interface) {
+pub fn teardown(interface: Interface) {
+    deactivate_record(interface.record());
+    if VIFS.radio_owner.get() == Some(interface.index()) {
         VIFS.radio_owner.set(None);
     }
-    publish_teardown_pas(crate::mac::low_mac(), interface);
-    true
+    publish_teardown_pas(crate::mac::low_mac(), interface.index());
 }
 
 /// Snapshot fields needed by JOIN-time scan restoration.
