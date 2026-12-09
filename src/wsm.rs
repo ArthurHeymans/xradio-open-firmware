@@ -567,13 +567,22 @@ impl<'a> UpdateIeRequest<'a> {
     }
 }
 
-/// START (0x0017): become an access point. The host sends it before the
-/// beacon template; BEACON_TRANSMIT turns beaconing on.
+/// What START asks the interface to become.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartMode {
+    /// Mode 0: an access point.
+    AccessPoint,
+    /// Mode 2, the host's listen mode: receive on a channel without joining
+    /// or beaconing.
+    Listen,
+}
+
+/// START (0x0017): become an access point, or listen. The host sends it
+/// before the beacon template; BEACON_TRANSMIT turns beaconing on. P2P
+/// group owners (mode 1) and bands other than 2.4 GHz do not parse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StartRequest<'a> {
-    /// 0 access point, 1 P2P group owner, 2 P2P device.
-    pub mode: u8,
-    pub band: u8,
+    pub mode: StartMode,
     pub channel_number: u16,
     /// Time units (1024 us).
     pub beacon_interval: u32,
@@ -595,9 +604,16 @@ impl<'a> StartRequest<'a> {
         if ssid_len > 32 {
             return Err(Error::InvalidStartRequest);
         }
+        let mode = match payload[0] {
+            0 => StartMode::AccessPoint,
+            2 => StartMode::Listen,
+            _ => return Err(Error::InvalidStartRequest),
+        };
+        if payload[1] != 0 {
+            return Err(Error::InvalidStartRequest);
+        }
         Ok(Self {
-            mode: payload[0],
-            band: payload[1],
+            mode,
             channel_number: read_u16(payload, 2)?,
             beacon_interval: read_u32(payload, 8)?,
             dtim_period: payload[12],
@@ -1285,8 +1301,17 @@ mod tests {
                 start.ssid,
                 start.basic_rate_set
             ),
-            (0, 6, 100, 2, &b"xr81"[..], 0x15)
+            (StartMode::AccessPoint, 6, 100, 2, &b"xr81"[..], 0x15)
         );
+        // P2P group owner, or the 5 GHz band.
+        for offset in [0, 1] {
+            let mut payload = payload;
+            payload[offset] = 1;
+            assert!(matches!(
+                Request::parse(START_REQ_ID, &payload),
+                Request::Start(Err(_))
+            ));
+        }
         payload[15] = 33;
         assert!(matches!(
             Request::parse(START_REQ_ID, &payload),
