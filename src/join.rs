@@ -146,7 +146,7 @@ pub fn return_from_scan(interface: u8) -> bool {
         return false;
     };
     crate::mac::low_mac().pas(2_usize).activity.set(0);
-    let bssid = (state.mode != crate::vif::Role::AccessPoint as u8).then_some(state.bssid);
+    let bssid = (state.phase.role() != Some(crate::vif::Role::AccessPoint)).then_some(state.bssid);
     program_joined_mac(interface, bssid)
 }
 

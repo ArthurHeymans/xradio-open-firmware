@@ -1122,7 +1122,7 @@ fn session_frame(
 
 /// The AP a station's interface joined; `None` for an access point.
 fn joined_ap(vif: &crate::vif::Vif) -> Option<[u8; 6]> {
-    (vif.mode.get() != crate::vif::Role::AccessPoint as u8)
+    (vif.phase.get().role() != Some(crate::vif::Role::AccessPoint))
         .then(|| vif.bssid.each_ref().map(core::cell::Cell::get))
 }
 
@@ -1173,9 +1173,9 @@ fn claim_frame(
     }
 
     let vif = crate::vif::vif(if_id);
-    let mode = vif.map(|vif| vif.mode.get());
-    let is_station = mode == Some(crate::vif::Role::Station as u8);
-    let is_ap = mode == Some(crate::vif::Role::AccessPoint as u8);
+    let role = vif.and_then(|vif| vif.phase.get().role());
+    let is_station = role == Some(crate::vif::Role::Station);
+    let is_ap = role == Some(crate::vif::Role::AccessPoint);
     let bssid = vif.map(|vif| vif.bssid.each_ref().map(core::cell::Cell::get));
     let own_mac = vif.map(|vif| vif.own_mac.each_ref().map(core::cell::Cell::get));
     let ap_peer = if is_ap { None } else { bssid };
