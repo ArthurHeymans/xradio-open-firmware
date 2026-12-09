@@ -52,6 +52,9 @@ members = ["xtask"]
 default-members = [".", "xtask"]
 resolver = "3"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [profile.release]
 codegen-units = 1
 lto = true
