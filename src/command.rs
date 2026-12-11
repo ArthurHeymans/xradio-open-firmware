@@ -25,7 +25,7 @@ pub(crate) fn key_change_pending(firmware: &crate::firmware::Firmware) -> bool {
     firmware
         .held_request
         .as_ref()
-        .is_some_and(|(request, _)| key_change::is_key_change(request.id))
+        .is_some_and(|held| key_change::is_key_change(held.request.id))
 }
 
 pub fn encode_debug_event(event_id: u32, data: u32, output: &mut [u8]) -> Option<usize> {
@@ -152,6 +152,11 @@ fn write_mib(
     if ok { 0 } else { STATUS_FAILURE }
 }
 
+pub(crate) struct HeldRequest {
+    request: ReceivedRequest,
+    since: u32,
+}
+
 /// Indications a command owes the host after its confirmation.
 #[derive(Debug, Default)]
 pub struct PendingIndications {
@@ -203,11 +208,14 @@ pub fn service_one(firmware: &mut crate::firmware::Firmware) {
             return;
         }
         let now = crate::platform::timer_now();
-        let Some((request, since)) = firmware.held_request.take().or_else(|| {
+        let Some(HeldRequest { request, since }) = firmware.held_request.take().or_else(|| {
             firmware
                 .transport
                 .poll_request()
-                .map(|request| (request, now))
+                .map(|request| HeldRequest {
+                    request,
+                    since: now,
+                })
         }) else {
             return;
         };
@@ -220,14 +228,14 @@ pub fn service_one(firmware: &mut crate::firmware::Firmware) {
                 && tx::probe_runtime_quiescent(firmware.tx_engine);
             match change.progress(firmware.crypto, quiet, since, now) {
                 key_change::Progress::Waiting => {
-                    firmware.held_request = Some((request, since));
+                    firmware.held_request = Some(HeldRequest { request, since });
                     return;
                 }
                 key_change::Progress::Complete(status) => Some(status),
             }
         } else {
             if waits_for_drain(firmware, &request) && now.wrapping_sub(since) < DRAIN_US {
-                firmware.held_request = Some((request, since));
+                firmware.held_request = Some(HeldRequest { request, since });
                 return;
             }
             None

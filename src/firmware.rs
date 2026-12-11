@@ -43,6 +43,20 @@ const WATCHDOG_PERIOD_US: u32 = 200_000;
 /// same wake conditions nothing.
 const LINGER_US: u32 = 5_000;
 
+#[derive(Clone, Copy)]
+struct ManagementConfirmation {
+    packet_id: u32,
+    status: u32,
+    tx_rate: u8,
+    ack_failures: u8,
+}
+
+/// One idle management opportunity on the active interface.
+struct ManagementPermit<'a> {
+    firmware: &'a mut Firmware,
+    if_id: u8,
+}
+
 /// The firmware after startup: the HIF transport, the TX engine and the
 /// lane state retained between passes.
 pub struct Firmware {
@@ -59,10 +73,10 @@ pub struct Firmware {
     pub(crate) beacons: beacon_loss::BeaconMonitor,
     pub(crate) ap: crate::ap::AccessPoint,
     pub(crate) power_save: crate::power_save::StationPowerSave,
-    pending_tx_confirmation: Option<(u32, u32, u8, u8)>,
+    pending_tx_confirmation: Option<ManagementConfirmation>,
     /// A RESET or management frame waiting for the frames in flight, and
     /// when it arrived.
-    pub(crate) held_request: Option<(crate::hif::ReceivedRequest, u32)>,
+    pub(crate) held_request: Option<command::HeldRequest>,
     last_watchdog_tick: u32,
     watchdog_timer_countdown: u8,
     /// Timer value of the latest watchdog sample.
@@ -329,7 +343,12 @@ impl Firmware {
                     self.power_save.completed(status == 0, completed_at);
                 }
                 tx::ManagementOwner::Host { packet_id } => {
-                    self.pending_tx_confirmation = Some((packet_id, status, tx_rate, ack_failures));
+                    self.pending_tx_confirmation = Some(ManagementConfirmation {
+                        packet_id,
+                        status,
+                        tx_rate,
+                        ack_failures,
+                    });
                 }
             }
         }
@@ -337,38 +356,53 @@ impl Firmware {
         // Our own frames wait out a scan: off the AP's channel they go
         // unheard, and their retries keep the publisher from the scan's
         // probes.
-        let scanning = self.scan.active_interface().is_some();
-        // Ask again: the completion just handled may have been this very
-        // frame, and publishing the stale answer sent every one twice.
         if !key_change_pending
-            && !scanning
+            && self.scan.active_interface().is_none()
             && self.pending_tx_confirmation.is_none()
             && !tx::host_management_runtime_active(self.tx_engine)
             && self.host_tx_driver.hardware_idle()
             && let Some(if_id) = vif::active_interface()
-            && let Some((link, frame)) = self
-                .radio
-                .block_ack_response()
-                .map(|frame| (0, frame))
-                .or_else(|| {
-                    self.tx_engine
-                        .ba
-                        .outgoing_with(crate::platform::timer_now(), |link, tid, ssn| {
-                            self.host_tx_driver.bar_ready(link, tid, ssn)
-                        })
-                })
+        {
+            ManagementPermit {
+                firmware: self,
+                if_id,
+            }
+            .publish();
+        }
+    }
+}
+
+impl ManagementPermit<'_> {
+    fn publish(self) {
+        let Self { firmware, if_id } = self;
+        // Recompute after servicing completions. A cached answer can send
+        // the just-completed frame twice.
+        if let Some((link, frame)) = firmware
+            .radio
+            .block_ack_response()
+            .map(|frame| (0, frame))
+            .or_else(|| {
+                firmware
+                    .tx_engine
+                    .ba
+                    .outgoing_with(crate::platform::timer_now(), |link, tid, ssn| {
+                        firmware.host_tx_driver.bar_ready(link, tid, ssn)
+                    })
+            })
         {
             let tid = frame.tid();
-            let ssn =
-                self.host_tx_driver
-                    .window_start(link, tid, tx::next_sequence(if_id, link, tid));
+            let ssn = firmware.host_tx_driver.window_start(
+                link,
+                tid,
+                tx::next_sequence(if_id, link, tid),
+            );
             // A response names its requester; a request goes to the link's peer.
             let recipient = vif::link_peer(if_id, link);
             let published = match (frame, recipient) {
                 (tx::ba::Outgoing::AddbaResponse { peer, .. }, _) | (_, Some(peer)) => {
                     tx::publish_block_ack_frame(
-                        self.tx_engine,
-                        self.crypto,
+                        firmware.tx_engine,
+                        firmware.crypto,
                         frame,
                         if_id,
                         peer,
@@ -383,38 +417,33 @@ impl Firmware {
                 }
                 other => other,
             };
-            let sessions = self.tx_engine.ba.link(link);
+            let sessions = firmware.tx_engine.ba.link(link);
             let sent_at = crate::platform::timer_now();
             match tracked {
                 // Answering the peer: nothing to track once it is out.
-                tx::ba::Outgoing::AddbaResponse { .. } => self.radio.block_ack_response_sent(),
+                tx::ba::Outgoing::AddbaResponse { .. } => firmware.radio.block_ack_response_sent(),
                 _ if published => {
                     // Its PM bit is clear: the AP takes us for awake.
-                    self.power_save.on_traffic(sent_at);
+                    firmware.power_save.on_traffic(sent_at);
                     sessions.published(tracked)
                 }
                 // Unsendable: drop it rather than hold data back forever.
                 _ => sessions.sent(tracked, sent_at),
             }
-        } else if !key_change_pending
-            && !scanning
-            && self.pending_tx_confirmation.is_none()
-            && !tx::host_management_runtime_active(self.tx_engine)
-            && self.host_tx_driver.hardware_idle()
-            && let Some(if_id) = vif::active_interface()
-            && let Some(pm) = self.power_save.outgoing(crate::platform::timer_now())
-        {
+        } else if let Some(pm) = firmware.power_save.outgoing(crate::platform::timer_now()) {
             // Not `self.now`, the watchdog's sample: traffic is timed with
             // the timer itself, and an older `now` reads as a long idle.
             let now = crate::platform::timer_now();
-            if tx::publish_power_save_null(self.tx_engine, self.crypto, if_id, pm) {
-                self.power_save.published(now);
+            if tx::publish_power_save_null(firmware.tx_engine, firmware.crypto, if_id, pm) {
+                firmware.power_save.published(now);
             } else {
-                self.power_save.completed(false, now);
+                firmware.power_save.publication_failed(now);
             }
         }
     }
+}
 
+impl Firmware {
     fn publish_indications(&mut self, host_request_waiting: bool) {
         if let Some(status) = self.pending_indications.join_complete
             && !host_request_waiting
@@ -477,7 +506,12 @@ impl Firmware {
     }
 
     fn publish_tx_confirmations(&mut self, host_request_waiting: bool) {
-        if let Some((packet_id, status, tx_rate, ack_failures)) = self.pending_tx_confirmation
+        if let Some(ManagementConfirmation {
+            packet_id,
+            status,
+            tx_rate,
+            ack_failures,
+        }) = self.pending_tx_confirmation
             && !host_request_waiting
             && self.transport.publish_with(|output| {
                 encode_tx_confirm(
