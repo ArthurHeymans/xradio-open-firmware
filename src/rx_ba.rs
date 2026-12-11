@@ -56,6 +56,25 @@ pub struct RxBlockAck<T> {
     allowed_tids: u8,
 }
 
+/// Exclusive access to a negotiated stream and its delivery queue for one frame.
+pub struct Admission<'a, T> {
+    session: &'a mut Session<T>,
+    ready: &'a mut [Option<T>; READY],
+    head: &'a mut usize,
+    len: &'a mut usize,
+}
+
+impl<T> Admission<'_, T> {
+    pub fn admit(self, sequence: u16, item: T, now: u32, discard: &mut impl FnMut(T)) {
+        self.session
+            .reorder
+            .receive(sequence, item, &mut |released| {
+                route(self.ready, self.head, self.len, discard, released)
+            });
+        note_hole(self.session, now);
+    }
+}
+
 impl<T> Default for RxBlockAck<T> {
     fn default() -> Self {
         Self::new()
@@ -90,9 +109,18 @@ impl<T> RxBlockAck<T> {
         })
     }
 
-    /// Whether `peer`'s frames of `tid` go through a session.
-    pub fn has_session(&self, peer: [u8; 6], tid: u8) -> bool {
-        self.slot_of(peer, tid).is_some()
+    pub fn admission(&mut self, peer: [u8; 6], tid: u8) -> Option<Admission<'_, T>> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .flatten()
+            .find(|s| s.peer == peer && s.tid == tid)?;
+        Some(Admission {
+            session,
+            ready: &mut self.ready,
+            head: &mut self.ready_head,
+            len: &mut self.ready_len,
+        })
     }
 
     /// The peer asks to send aggregates for `tid`, starting at `ssn`. A
@@ -219,37 +247,6 @@ impl<T> RxBlockAck<T> {
             });
             note_hole(session, now);
         }
-    }
-
-    /// `peer`'s frame of `tid` with sequence number `sequence` arrived at
-    /// `now`. Returns it back when there is no session; otherwise it is held
-    /// or queued for the host in order.
-    pub fn admit(
-        &mut self,
-        peer: [u8; 6],
-        tid: u8,
-        sequence: u16,
-        item: T,
-        now: u32,
-        discard: &mut impl FnMut(T),
-    ) -> Option<T> {
-        let Some(slot) = self.slot_of(peer, tid) else {
-            return Some(item);
-        };
-        let Self {
-            sessions,
-            ready,
-            ready_head,
-            ready_len,
-            ..
-        } = self;
-        if let Some(session) = sessions[slot].as_mut() {
-            session.reorder.receive(sequence, item, &mut |released| {
-                route(ready, ready_head, ready_len, discard, released)
-            });
-            note_hole(session, now);
-        }
-        None
     }
 
     /// Give up holes older than [`HOLE_TIMEOUT_US`], or every hole when the
@@ -446,14 +443,13 @@ mod tests {
             })
         );
         for sequence in [101, 102, 100, 100] {
-            assert_eq!(
-                rx.admit(P, 0, sequence, sequence, 0, &mut |item| dropped.push(item)),
-                None
-            );
+            rx.admission(P, 0)
+                .unwrap()
+                .admit(sequence, sequence, 0, &mut |item| dropped.push(item));
         }
         assert_eq!(drain(&mut rx), [100, 101, 102]);
         assert_eq!(dropped, [100]);
-        assert_eq!(rx.admit(P, 5, 1, 1, 0, &mut |_| ()), Some(1));
+        assert!(rx.admission(P, 5).is_none());
     }
 
     #[test]
@@ -473,22 +469,22 @@ mod tests {
                 window: 0
             })
         );
-        assert!(!rx.has_session(P, 3));
+        assert!(rx.admission(P, 3).is_none());
     }
 
     #[test]
     fn holes_are_given_up_on_timeout_and_block_ack_requests() {
         let mut rx = RxBlockAck::new();
         rx.on_addba_request([0; 6], 1, 0, true, 16, 0, 0xff, &mut |_| (), &mut |_| ());
-        rx.admit(P, 0, 2, 2, 1_000, &mut |_| ());
+        rx.admission(P, 0).unwrap().admit(2, 2, 1_000, &mut |_| ());
         rx.service(1_000 + HOLE_TIMEOUT_US - 1, false, &mut |_| ());
         assert!(drain(&mut rx).is_empty());
         rx.service(1_000 + HOLE_TIMEOUT_US, false, &mut |_| ());
         assert_eq!(drain(&mut rx), [2]);
-        rx.admit(P, 0, 5, 5, 0, &mut |_| ());
+        rx.admission(P, 0).unwrap().admit(5, 5, 0, &mut |_| ());
         rx.on_block_ack_request(P, 0, 6, 0, &mut |_| ());
         assert_eq!(drain(&mut rx), [5]);
-        rx.admit(P, 0, 8, 8, 0, &mut |_| ());
+        rx.admission(P, 0).unwrap().admit(8, 8, 0, &mut |_| ());
         rx.service(0, true, &mut |_| ());
         assert_eq!(drain(&mut rx), [8]);
     }
@@ -497,8 +493,8 @@ mod tests {
     fn bar_times_the_new_hole_but_does_not_extend_an_unchanged_one() {
         let mut rx = RxBlockAck::new();
         rx.on_addba_request(P, 1, 0, true, 16, 0, 1, &mut |_| (), &mut |_| ());
-        rx.admit(P, 0, 1, 1, 0, &mut |_| ());
-        rx.admit(P, 0, 3, 3, 0, &mut |_| ());
+        rx.admission(P, 0).unwrap().admit(1, 1, 0, &mut |_| ());
+        rx.admission(P, 0).unwrap().admit(3, 3, 0, &mut |_| ());
         let bar = HOLE_TIMEOUT_US - 1;
         rx.on_block_ack_request(P, 0, 1, bar, &mut |_| ());
         assert_eq!(drain(&mut rx), [1]);
@@ -513,15 +509,15 @@ mod tests {
     fn a_delba_delivers_what_the_session_holds_and_a_reset_drops_it() {
         let mut rx = RxBlockAck::new();
         rx.on_addba_request([0; 6], 1, 4, true, 16, 0, 0xff, &mut |_| (), &mut |_| ());
-        rx.admit(P, 4, 3, 3, 0, &mut |_| ());
+        rx.admission(P, 4).unwrap().admit(3, 3, 0, &mut |_| ());
         assert_eq!(rx.end_session(P, 4, &mut |_| ()), Some(0));
         assert_eq!(drain(&mut rx), [3]);
         rx.on_addba_request([0; 6], 2, 4, true, 16, 0, 0xff, &mut |_| (), &mut |_| ());
-        rx.admit(P, 4, 3, 3, 0, &mut |_| ());
+        rx.admission(P, 4).unwrap().admit(3, 3, 0, &mut |_| ());
         let mut dropped = Vec::new();
         rx.reset(&mut |item| dropped.push(item));
         assert_eq!((drain(&mut rx), dropped), (Vec::new(), std::vec![3]));
-        assert!(!rx.has_session(P, 4));
+        assert!(rx.admission(P, 4).is_none());
     }
 
     #[test]
@@ -531,7 +527,7 @@ mod tests {
         let mut retire = |slot| retired.push(slot);
         rx.on_addba_request(P, 1, 0, true, 16, 0, 0xff, &mut |_| (), &mut retire);
         rx.on_addba_request(P, 2, 6, true, 16, 0, 0xff, &mut |_| (), &mut retire);
-        rx.admit(P, 6, 3, 3, 0, &mut |_| ());
+        rx.admission(P, 6).unwrap().admit(3, 3, 0, &mut |_| ());
         assert_eq!(rx.end_session(P, 0, &mut |_| ()), Some(0));
         // Replacing slot 1 can allocate slot 0, but must retire slot 1 first.
         assert_eq!(
@@ -548,7 +544,7 @@ mod tests {
             Addba::Declined,
         );
         assert_eq!(retired, [1, 0]);
-        assert!(!rx.has_session(P, 6));
+        assert!(rx.admission(P, 6).is_none());
         assert_eq!(rx.end_session(P, 6, &mut |_| ()), None);
     }
 
@@ -581,7 +577,7 @@ mod tests {
             add(&mut rx, p, p + 10);
         }
         assert_eq!(add(&mut rx, 5, 15), Addba::Busy);
-        assert!(!rx.has_session([5; 6], 3));
+        assert!(rx.admission([5; 6], 3).is_none());
         rx.end_peer([2; 6], &mut |_| ());
         add(&mut rx, 3, 23); // replace an unpublished agreement
         assert_eq!(rx.take_response(), reply(1, 11));
@@ -599,12 +595,11 @@ mod tests {
         let mut rx = RxBlockAck::new();
         rx.on_addba_request(a, 1, 0, true, 16, 10, 0xff, &mut |_| (), &mut |_| ());
         rx.on_addba_request(b, 2, 0, true, 16, 50, 0xff, &mut |_| (), &mut |_| ());
-        assert!(rx.has_session(a, 0) && rx.has_session(b, 0));
-        assert_eq!(rx.admit(a, 0, 11, 11, 0, &mut |_| ()), None);
-        assert_eq!(rx.admit(b, 0, 50, 50, 0, &mut |_| ()), None);
+        rx.admission(a, 0).unwrap().admit(11, 11, 0, &mut |_| ());
+        rx.admission(b, 0).unwrap().admit(50, 50, 0, &mut |_| ());
         assert_eq!(drain(&mut rx), [50]);
         assert_eq!(rx.end_session(b, 0, &mut |_| ()), Some(1));
-        assert!(rx.has_session(a, 0) && !rx.has_session(b, 0));
-        assert_eq!(rx.admit([3; 6], 0, 1, 1, 0, &mut |_| ()), Some(1));
+        assert!(rx.admission(a, 0).is_some() && rx.admission(b, 0).is_none());
+        assert!(rx.admission([3; 6], 0).is_none());
     }
 }

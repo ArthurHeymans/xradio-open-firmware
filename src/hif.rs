@@ -115,6 +115,35 @@ const fn tx_ring_has_capacity(producer: u32, consumer: u32) -> bool {
 
 const OUTPUT_QUEUE_DEPTH: u32 = 64;
 
+struct SharedSlot(u8);
+
+impl SharedSlot {
+    fn address(&self) -> usize {
+        packet_ram::hif_output(self.0.into())
+    }
+}
+
+struct SharedSlots {
+    used: [bool; 4],
+}
+
+impl SharedSlots {
+    fn reserve(&mut self) -> Option<SharedSlot> {
+        let slot = self.used.iter().position(|used| !used)?;
+        self.used[slot] = true;
+        Some(SharedSlot(slot as u8))
+    }
+
+    fn release(&mut self, slot: SharedSlot) {
+        self.used[usize::from(slot.0)] = false;
+    }
+}
+
+enum OutputBacking {
+    Radio(RxToken),
+    Shared(SharedSlot),
+}
+
 const fn output_queue_has_capacity(producer: u32, consumer: u32) -> bool {
     producer.wrapping_sub(consumer) < OUTPUT_QUEUE_DEPTH
 }
@@ -285,12 +314,11 @@ pub struct Transport {
     state: &'static mut HifRingState,
     queues: &'static mut HifQueues,
     shared: &'static HifShared,
-    output_releases: [Option<RxToken>; 64],
+    backing: [Option<OutputBacking>; OUTPUT_QUEUE_DEPTH as usize],
     /// RX FIFO slots the host has read, oldest first, for the radio to
     /// release ([`Transport::take_returned_rx`]).
     returned_rx: ReturnedRx,
-    output_shared_slots: [Option<u8>; 64],
-    shared_slots_in_use: [bool; 4],
+    slots: SharedSlots,
     tx_completion_pending: bool,
     rx_request_pending: bool,
 }
@@ -448,7 +476,8 @@ impl Transport {
     pub fn activity(&self, activity: crate::activity::Activity) -> crate::activity::Activity {
         let state = &*self.state;
         let slots = self
-            .shared_slots_in_use
+            .slots
+            .used
             .iter()
             .fold(0, |bits, used| bits << 1 | u32::from(*used));
         activity
@@ -524,10 +553,9 @@ impl Transport {
             state,
             queues,
             shared,
-            output_releases: [const { None }; 64],
+            backing: [const { None }; OUTPUT_QUEUE_DEPTH as usize],
             returned_rx: ReturnedRx::new(),
-            output_shared_slots: [const { None }; 64],
-            shared_slots_in_use: [false; 4],
+            slots: SharedSlots { used: [false; 4] },
             tx_completion_pending: false,
             rx_request_pending: false,
         }
@@ -632,11 +660,12 @@ impl Transport {
 
             queue_consumer = queue_consumer.wrapping_add(1);
             self.state.tx_reclaimed = queue_consumer;
-            if let Some(token) = self.output_releases[queue_slot].take() {
-                self.returned_rx.push(token);
-            }
-            if let Some(shared_slot) = self.output_shared_slots[queue_slot].take() {
-                self.shared_slots_in_use[usize::from(shared_slot)] = false;
+            match self.backing[queue_slot]
+                .take()
+                .expect("queued descriptor has backing")
+            {
+                OutputBacking::Radio(token) => self.returned_rx.push(token),
+                OutputBacking::Shared(slot) => self.slots.release(slot),
             }
             self.queues.tx_buffers[queue_slot] = 0;
         }
@@ -666,38 +695,18 @@ impl Transport {
     pub fn spare_responses(&mut self) -> u32 {
         // Reclaim first: it frees shared buffers as well as descriptors.
         self.reclaim_tx();
-        let free_slots = self
-            .shared_slots_in_use
-            .iter()
-            .filter(|used| !**used)
-            .count() as u32;
+        let free_slots = self.slots.used.iter().filter(|used| !**used).count() as u32;
         self.spare_publications().min(free_slots)
     }
 
     pub fn output_available(&mut self) -> bool {
-        self.publication_available() && self.shared_slots_in_use.iter().any(|in_use| !in_use)
+        self.publication_available() && self.slots.used.contains(&false)
     }
 
     /// Fill a free 384-byte output buffer and publish it: `fill` returns the
     /// length it wrote, or `None` to publish nothing. Whether it published.
     pub fn publish_with(&mut self, fill: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
-        if !self.output_available() {
-            return false;
-        }
-        let Some(slot) = self.shared_slots_in_use.iter().position(|in_use| !in_use) else {
-            return false;
-        };
-        let address = packet_ram::hif_output(slot);
-        // SAFETY: a free shared buffer: no descriptor references it until it
-        // is published below, and the borrow ends with `fill`.
-        let buffer =
-            unsafe { core::slice::from_raw_parts_mut(address as *mut u8, SHARED_BUFFER_SIZE) };
-        let Some(length) = fill(buffer).filter(|&length| length <= SHARED_BUFFER_SIZE) else {
-            return false;
-        };
-        self.shared_slots_in_use[slot] = true;
-        self.enqueue_output(address, length as u16, None, Some(slot as u8));
-        true
+        self.publish_shared(|buffer, _| fill(buffer).filter(|&length| length <= SHARED_BUFFER_SIZE))
     }
 
     fn detach_rx_buffer(&mut self, consumer: u32) {
@@ -779,7 +788,7 @@ impl Transport {
         response_storage_available(
             self.state.tx_queued,
             self.state.tx_reclaimed,
-            &self.shared_slots_in_use,
+            &self.slots.used,
         )
     }
 
@@ -882,13 +891,7 @@ impl Transport {
 
     /// Appends one complete message to the vendor-shaped 64-entry software
     /// output queue, then fills any free hardware descriptors in FIFO order.
-    fn enqueue_output(
-        &mut self,
-        buffer_address: usize,
-        length: u16,
-        release: Option<RxToken>,
-        shared_slot: Option<u8>,
-    ) {
+    fn enqueue_output(&mut self, buffer_address: usize, length: u16, backing: OutputBacking) {
         let queued = self.state.tx_queued;
         assert!(output_queue_has_capacity(queued, self.state.tx_reclaimed));
         let queue_slot = (queued & 63) as usize;
@@ -897,8 +900,7 @@ impl Transport {
             unsafe { (buffer_address as *const u16).read_volatile() },
             length
         );
-        self.output_releases[queue_slot] = release;
-        self.output_shared_slots[queue_slot] = shared_slot;
+        self.backing[queue_slot] = Some(backing);
         self.state.tx_queued = queued.wrapping_add(1);
         self.stage_next_tx();
         drain_write_buffer();
@@ -911,13 +913,20 @@ impl Transport {
         &mut self,
         fill: impl FnOnce(&mut [u8], &mut dyn FnMut(RequestReleaseToken)) -> usize,
     ) -> bool {
-        if !self.output_available() {
+        self.publish_shared(|buffer, release| Some(fill(buffer, release)))
+    }
+
+    fn publish_shared(
+        &mut self,
+        fill: impl FnOnce(&mut [u8], &mut dyn FnMut(RequestReleaseToken)) -> Option<usize>,
+    ) -> bool {
+        if !self.publication_available() {
             return false;
         }
-        let Some(slot) = self.shared_slots_in_use.iter().position(|in_use| !in_use) else {
+        let Some(slot) = self.slots.reserve() else {
             return false;
         };
-        let address = packet_ram::hif_output(slot);
+        let address = slot.address();
         // SAFETY: a free shared buffer: no descriptor references it until it
         // is published below, and the borrow ends with `fill`.
         let buffer =
@@ -928,11 +937,14 @@ impl Transport {
             };
             fill(buffer, &mut release)
         };
+        let Some(length) = length else {
+            self.slots.release(slot);
+            return false;
+        };
         if length > SHARED_BUFFER_SIZE {
             crate::halt_always!();
         }
-        self.shared_slots_in_use[slot] = true;
-        self.enqueue_output(address, length as u16, None, Some(slot as u8));
+        self.enqueue_output(address, length as u16, OutputBacking::Shared(slot));
         true
     }
 
@@ -952,13 +964,11 @@ impl Transport {
     ) {
         self.reclaim_tx();
         assert!(self.response_available());
-        let shared_slot =
-            self.shared_slots_in_use
-                .iter()
-                .position(|used| !*used)
-                .expect("response availability guarantees a shared slot") as u8;
-        self.shared_slots_in_use[usize::from(shared_slot)] = true;
-        let buffer_address = packet_ram::hif_output(usize::from(shared_slot));
+        let slot = self
+            .slots
+            .reserve()
+            .expect("response availability guarantees a shared slot");
+        let buffer_address = slot.address();
         let count = usize::from(length)
             .min(source.len())
             .min(SHARED_BUFFER_SIZE);
@@ -968,7 +978,7 @@ impl Transport {
             core::ptr::copy_nonoverlapping(source.as_ptr(), buffer_address as *mut u8, count);
         }
         self.append_request_credit(token);
-        self.enqueue_output(buffer_address, count as u16, None, Some(shared_slot));
+        self.enqueue_output(buffer_address, count as u16, OutputBacking::Shared(slot));
     }
 
     /// Publishes a retained packet-DMA RX slot directly. Its token comes back
@@ -977,8 +987,7 @@ impl Transport {
         self.enqueue_output(
             indication.address as usize,
             indication.length,
-            Some(indication.release),
-            None,
+            OutputBacking::Radio(indication.release),
         );
     }
 }

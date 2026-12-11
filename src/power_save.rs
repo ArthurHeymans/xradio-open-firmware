@@ -74,12 +74,22 @@ enum Ap {
     Asleep,
 }
 
-/// A null frame owed or on its way: its PM bit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Notice {
-    pm: bool,
-    /// When it went out, while it is in flight.
-    sent_at: Option<u32>,
+enum Intent {
+    Sleep,
+    Wake,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Notice {
+    Owed {
+        intent: Intent,
+        retry_at: Option<u32>,
+    },
+    InFlight {
+        intent: Intent,
+        sent_at: u32,
+    },
 }
 
 /// The receiver's state.
@@ -153,8 +163,6 @@ pub struct StationPowerSave {
     notice: Option<Notice>,
     /// When a frame last went to or came from the AP.
     last_activity: u32,
-    /// A null frame that got no ACK goes again after `RETRY_US`.
-    retry_at: Option<u32>,
 }
 
 impl Default for StationPowerSave {
@@ -178,7 +186,6 @@ impl StationPowerSave {
             ap: Ap::Awake,
             notice: None,
             last_activity: 0,
-            retry_at: None,
         }
     }
 
@@ -189,13 +196,8 @@ impl StationPowerSave {
     /// SET_PM.
     pub fn set_mode(&mut self, mode: Mode, now: u32) {
         self.mode = mode;
-        if mode == Mode::Active
-            && self
-                .notice
-                .is_some_and(|notice| notice.pm && notice.sent_at.is_none())
-        {
-            self.notice = None;
-            self.retry_at = None;
+        if mode == Mode::Active {
+            self.cancel_unsent_sleep();
         }
         if self.notice.is_none() {
             self.last_activity = now;
@@ -350,12 +352,18 @@ impl StationPowerSave {
     pub fn on_traffic(&mut self, now: u32) {
         self.last_activity = now;
         self.ap = Ap::Awake;
-        if self
-            .notice
-            .is_some_and(|notice| notice.pm && notice.sent_at.is_none())
-        {
+        self.cancel_unsent_sleep();
+    }
+
+    fn cancel_unsent_sleep(&mut self) {
+        if matches!(
+            self.notice,
+            Some(Notice::Owed {
+                intent: Intent::Sleep,
+                ..
+            })
+        ) {
             self.notice = None;
-            self.retry_at = None;
         }
     }
 
@@ -363,15 +371,9 @@ impl StationPowerSave {
     /// from idling back to sleep, without pretending the AP cleared our PM bit
     /// if the AP currently thinks we are asleep.
     pub fn on_rx_traffic(&mut self, now: u32) {
-        if self.ap == Ap::Awake && self.notice.is_none_or(|n| n.sent_at.is_none()) {
+        if self.ap == Ap::Awake && !matches!(self.notice, Some(Notice::InFlight { .. })) {
             self.last_activity = now;
-            if self
-                .notice
-                .is_some_and(|notice| notice.pm && notice.sent_at.is_none())
-            {
-                self.notice = None;
-                self.retry_at = None;
-            }
+            self.cancel_unsent_sleep();
         }
     }
 
@@ -414,9 +416,9 @@ impl StationPowerSave {
             && self.notice.is_none()
             && tim.is_some_and(|tim| tim.buffered_for(self.aid))
         {
-            self.notice = Some(Notice {
-                pm: false,
-                sent_at: None,
+            self.notice = Some(Notice::Owed {
+                intent: Intent::Wake,
+                retry_at: None,
             });
         }
     }
@@ -432,72 +434,78 @@ impl StationPowerSave {
         if self.aid == 0 {
             return None;
         }
-        if let Some(notice) = self.notice {
-            return (notice.sent_at.is_none()
-                && self
-                    .retry_at
-                    .is_none_or(|at| now.wrapping_sub(at) as i32 >= 0))
-            .then_some(notice.pm);
+        match self.notice {
+            Some(Notice::InFlight { .. }) => return None,
+            Some(Notice::Owed { intent, retry_at }) => {
+                return retry_at
+                    .is_none_or(|at| now.wrapping_sub(at) as i32 >= 0)
+                    .then_some(intent == Intent::Sleep);
+            }
+            None => {}
         }
-        let pm = match (self.mode, self.ap) {
+        let intent = match (self.mode, self.ap) {
             (Mode::PowerSave { idle_us }, Ap::Awake)
                 if now.wrapping_sub(self.last_activity) >= idle_us =>
             {
-                true
+                Intent::Sleep
             }
-            (Mode::Active, Ap::Asleep) => false,
+            (Mode::Active, Ap::Asleep) => Intent::Wake,
             _ => return None,
         };
-        self.notice = Some(Notice { pm, sent_at: None });
-        Some(pm)
+        self.notice = Some(Notice::Owed {
+            intent,
+            retry_at: None,
+        });
+        Some(intent == Intent::Sleep)
     }
 
     /// The null frame went to the MAC at `now`.
     pub fn published(&mut self, now: u32) {
-        if let Some(notice) = self.notice.as_mut() {
-            notice.sent_at = Some(now);
+        if let Some(Notice::Owed { intent, .. }) = self.notice {
+            self.notice = Some(Notice::InFlight {
+                intent,
+                sent_at: now,
+            });
+        }
+    }
+
+    pub fn publication_failed(&mut self, now: u32) {
+        if let Some(Notice::Owed { intent, .. }) = self.notice {
+            self.resolve(intent, false, false, now);
         }
     }
 
     /// The null frame completed: acknowledged by the AP or not.
     pub fn completed(&mut self, acknowledged: bool, now: u32) {
-        let Some(notice) = self.notice.take() else {
+        let Some(Notice::InFlight { intent, sent_at }) = self.notice else {
             return;
         };
         // A frame of ours after the null (PM clear) woke the AP again.
-        let traffic_since = notice
-            .sent_at
-            .is_some_and(|sent| self.last_activity.wrapping_sub(sent) as i32 > 0);
-        if acknowledged {
-            self.ap = if notice.pm && !traffic_since {
-                Ap::Asleep
-            } else {
-                Ap::Awake
-            };
-            self.retry_at = None;
-            self.last_activity = now;
-        } else if notice.pm && self.mode == Mode::Active {
-            // Host selected Active while PM=1 was in flight. Do not retry PM=1;
-            // the unacked frame may still have reached the AP, so treat it as
-            // asleep unless later PM=0 traffic already woke it, letting
-            // `outgoing` send PM=0 immediately.
-            self.ap = if traffic_since { Ap::Awake } else { Ap::Asleep };
-            self.retry_at = None;
-            self.last_activity = now;
-        } else if !notice.pm && !matches!(self.mode, Mode::Active) {
-            // Host re-entered PowerSave while PM=0 was in flight. If the
-            // unacked frame reached the AP it stopped buffering, so mark it
-            // awake and let the idle timer re-enter sleep cleanly.
-            self.ap = Ap::Awake;
-            self.retry_at = None;
-            self.last_activity = now;
-        } else {
-            self.notice = Some(Notice {
-                sent_at: None,
-                ..notice
+        let traffic_since = self.last_activity.wrapping_sub(sent_at) as i32 > 0;
+        self.resolve(intent, acknowledged, traffic_since, now);
+    }
+
+    fn resolve(&mut self, intent: Intent, acknowledged: bool, traffic_since: bool, now: u32) {
+        let still_wanted = matches!(
+            (intent, self.mode),
+            (Intent::Sleep, Mode::PowerSave { .. }) | (Intent::Wake, Mode::Active)
+        );
+        if !acknowledged && still_wanted {
+            self.notice = Some(Notice::Owed {
+                intent,
+                retry_at: Some(now.wrapping_add(RETRY_US)),
             });
-            self.retry_at = Some(now.wrapping_add(RETRY_US));
+            return;
         }
+        // A stale intent may have reached the AP even without an ACK. Reconcile
+        // against the new mode instead of retrying the old PM bit.
+        self.notice = None;
+        self.ap = if intent == Intent::Sleep && !traffic_since {
+            Ap::Asleep
+        } else {
+            Ap::Awake
+        };
+        self.last_activity = now;
     }
 
     /// Microseconds until [`Self::outgoing`] has something to send, or the
@@ -506,10 +514,13 @@ impl StationPowerSave {
         if let Receiver::Dozing { wake_at } = self.receiver {
             return Some(crate::deadline::until(wake_at, now));
         }
-        if self.aid == 0 || self.notice.is_some_and(|notice| notice.sent_at.is_some()) {
+        if self.aid == 0 || matches!(self.notice, Some(Notice::InFlight { .. })) {
             return None;
         }
-        if let Some(at) = self.retry_at.filter(|_| self.notice.is_some()) {
+        if let Some(Notice::Owed {
+            retry_at: Some(at), ..
+        }) = self.notice
+        {
             return Some(crate::deadline::until(at, now));
         }
         if let Some(until) = self.group_until
@@ -647,6 +658,19 @@ mod tests {
         let mut cut = beacon(&[0, 3, 1, 0]);
         cut.truncate(cut.len() - 1);
         assert_eq!(tim(&cut), None);
+    }
+
+    #[test]
+    fn unpublished_sleep_retries_until_traffic_cancels_it() {
+        let mut ps = StationPowerSave::new();
+        ps.set_aid(9);
+        ps.set_mode(Mode::PowerSave { idle_us: 1_000 }, 0);
+        assert_eq!(ps.outgoing(1_000), Some(true));
+        ps.publication_failed(1_000);
+        assert_eq!(ps.wake_in(1_000), Some(RETRY_US));
+        ps.on_rx_traffic(1_100);
+        assert_eq!(ps.wake_in(1_100), Some(1_000));
+        assert_eq!(ps.outgoing(2_100), Some(true));
     }
 
     #[test]
