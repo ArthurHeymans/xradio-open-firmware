@@ -1458,7 +1458,7 @@ fn claim_frame(
 /// hand it to its BlockAck session.
 fn deliver(
     fifo: &mut Fifo,
-    sessions: Option<&mut RxBlockAck<PendingIndication>>,
+    mut sessions: Option<&mut RxBlockAck<PendingIndication>>,
     crypto: Option<&mut Crypto>,
     claimed: Claimed,
     if_id: u8,
@@ -1479,7 +1479,8 @@ fn deliver(
     let frame = unsafe { frame_bytes(frame_address, frame_len) };
     // A completed/prefetched decrypt can cross a key change before delivery.
     // Reject revoked authority before it can move a peer's reorder window.
-    if indication_flags & 7 == 3
+    let decrypted = indication_flags & 7 == 3;
+    if decrypted
         && !key_epoch.is_some_and(|epoch| {
             crypto
                 .as_ref()
@@ -1492,12 +1493,11 @@ fn deliver(
         return None;
     }
     // A frame of one of the peer's BlockAck sessions waits its turn.
-    let session = sessions.and_then(|sessions| {
+    let session = sessions.as_deref_mut().and_then(|sessions| {
         let vif = crate::vif::vif(if_id)?;
         let own = vif.own_mac.each_ref().map(core::cell::Cell::get);
-        session_frame(frame, own, joined_ap(vif))
-            .filter(|&(peer, tid, _)| sessions.has_session(peer, tid))
-            .map(|session| (session, sessions))
+        let (peer, tid, sequence) = session_frame(frame, own, joined_ap(vif))?;
+        Some((sessions.admission(peer, tid)?, sequence))
     });
     let group_addressed = frame.get(4).is_some_and(|address| address & 1 != 0);
 
@@ -1518,7 +1518,7 @@ fn deliver(
         key_epoch,
     };
 
-    let indication = if let Some(((peer, tid, sequence), sessions)) = session {
+    let indication = if let Some((stream, sequence)) = session {
         write_indication_header(
             frame_address,
             message_length,
@@ -1528,29 +1528,14 @@ fn deliver(
             rcpi,
             indication_flags,
         );
-        match sessions.admit(
-            peer,
-            tid,
-            sequence,
-            indication,
-            now,
-            &mut |indication: PendingIndication| fifo.release(indication.release),
-        ) {
-            None => return crypto.and_then(|crypto| take_ready(fifo, sessions, crypto, if_id)),
-            Some(returned) => {
-                if !crypto.map_or(indication_flags & 7 != 3, |crypto| {
-                    fresh(crypto, if_id, &returned)
-                }) {
-                    drop_replay(fifo, returned.release);
-                    return None;
-                }
-                returned
-            }
-        }
+        stream.admit(sequence, indication, now, &mut |item| {
+            fifo.release(item.release)
+        });
+        return take_ready(fifo, sessions?, crypto?, if_id);
     } else {
         // The scan path, without keys, passes beacons and probe responses
         // alone; any frame it decrypted would be dropped here.
-        let is_fresh = if indication_flags & 7 != 3 {
+        let is_fresh = if !decrypted {
             true
         } else {
             crypto.is_some_and(|crypto| {
