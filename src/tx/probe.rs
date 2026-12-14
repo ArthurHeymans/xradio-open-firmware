@@ -175,6 +175,8 @@ pub fn prepare_probe_context(
     context.tx_rate.set(rate);
     context.retry_policy.set(0x0f);
     context.request_flag_rate_bits.set(0);
+    context.protection.set(None);
+    context.erp_protection.set(false);
     context.flags.set(flags);
     context
         .duration_slot
