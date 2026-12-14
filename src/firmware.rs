@@ -464,14 +464,14 @@ impl Firmware {
             && !host_request_waiting
             && self
                 .transport
-                .publish_with(|output| encode_debug_event(event.event_id(), 0, output))
+                .publish_with(|output| encode_debug_event(event.event_id(), 0, output).ok())
         {
             self.beacons.reported();
         }
         if let Some(average) = self.beacons.signal.unreported()
             && !host_request_waiting
             && self.transport.publish_with(|output| {
-                encode_debug_event(crate::signal::EVENT_RCPI_RSSI, u32::from(average), output)
+                encode_debug_event(crate::signal::EVENT_RCPI_RSSI, u32::from(average), output).ok()
             })
         {
             self.beacons.signal.reported();
@@ -608,9 +608,9 @@ impl Firmware {
             tx::ActiveProbeReport::Completed {
                 opportunity,
                 context,
-                status,
+                status: _,
             } => {
-                if !self.scan.complete_probe(opportunity, status) {
+                if !self.scan.complete_probe(opportunity) {
                     loop {
                         core::hint::spin_loop();
                     }

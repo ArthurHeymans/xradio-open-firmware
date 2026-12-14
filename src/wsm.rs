@@ -82,6 +82,8 @@ pub const SUSPEND_RESUME_IND_ID: u16 = 0x080c;
 pub const EDCA_PARAMS_RESP_ID: u16 = 0x0413;
 /// A received frame.
 pub const RECEIVE_IND_ID: u16 = 0x0804;
+/// XR819 open-firmware debug event indication.
+pub const DEBUG_EVENT_IND_ID: u16 = 0x0805;
 
 pub const STATUS_SUCCESS: u32 = 0;
 pub const STATUS_FAILURE: u32 = 1;
@@ -1350,30 +1352,6 @@ pub(crate) fn receive_indication_header_words(
     ReceiveIndicationHeaderWire::new(if_id, len, 0, channel, rate, rcpi, flags).words()
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub fn encode_receive_indication(
-    if_id: u8,
-    status: u32,
-    channel: u16,
-    rate: u8,
-    rcpi: u8,
-    flags: u32,
-    frame: &[u8],
-    output: &mut [u8],
-) -> Result<usize, Error> {
-    const METADATA_LEN: usize = 12;
-    let len = HEADER_LEN + METADATA_LEN + frame.len();
-    if if_id > 2 || len > u16::MAX as usize || output.len() < len {
-        return Err(Error::OutputTooSmall);
-    }
-    let header =
-        ReceiveIndicationHeaderWire::new(if_id, len as u16, status, channel, rate, rcpi, flags);
-    write_wire(output, 0, &header)?;
-    output[HEADER_LEN + METADATA_LEN..len].copy_from_slice(frame);
-    Ok(len)
-}
-
 pub fn encode_scan_complete_indication(
     status: u32,
     psm: u8,
@@ -1438,18 +1416,16 @@ pub fn encode_configuration_response(
     Ok(LEN)
 }
 
-/// XR819 open-firmware debug event indication.
-pub fn encode_debug_event(event_id: u32, data: u32, output: &mut [u8]) -> Option<usize> {
+pub fn encode_debug_event(event_id: u32, data: u32, output: &mut [u8]) -> Result<usize, Error> {
     const LEN: usize = HEADER_LEN + 8;
     if output.len() < LEN {
-        return None;
+        return Err(Error::OutputTooSmall);
     }
     Header {
         len: LEN as u16,
-        id: 0x0805,
+        id: DEBUG_EVENT_IND_ID,
     }
-    .encode(output)
-    .ok()?;
+    .encode(output)?;
     write_wire(
         output,
         HEADER_LEN,
@@ -1457,9 +1433,8 @@ pub fn encode_debug_event(event_id: u32, data: u32, output: &mut [u8]) -> Option
             event_id: event_id.into(),
             data: data.into(),
         },
-    )
-    .ok()?;
-    Some(LEN)
+    )?;
+    Ok(LEN)
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, Error> {
@@ -1670,12 +1645,12 @@ mod tests {
     }
 
     #[test]
-    fn receive_indication_matches_driver_layout() {
-        let frame = [0x80, 0x00, 1, 2, 3, 4];
-        let mut output = [0; 32];
-        let length =
-            encode_receive_indication(0, 0, 6, 0, 120, 1 << 7, &frame, &mut output).unwrap();
-        assert_eq!(length, 22);
+    fn receive_indication_header_matches_driver_layout() {
+        let words = receive_indication_header_words(0, 22, 6, 0, 120, 1 << 7);
+        let mut output = [0_u8; 16];
+        for (index, word) in words.into_iter().enumerate() {
+            output[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
         assert_eq!(read_u16(&output, 0), Ok(22));
         assert_eq!(read_u16(&output, 2), Ok(0x0804));
         assert_eq!(read_u32(&output, 4), Ok(0));
@@ -1683,7 +1658,6 @@ mod tests {
         assert_eq!(output[10], 0);
         assert_eq!(output[11], 120);
         assert_eq!(read_u32(&output, 12), Ok(1 << 7));
-        assert_eq!(&output[16..22], &frame);
     }
 
     #[test]

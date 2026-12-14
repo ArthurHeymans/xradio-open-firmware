@@ -973,16 +973,15 @@ pub fn reserve_non_aggregate_scheduler_in_batch(
     retained: &mut RetainedHostTx,
     pipe: u8,
     slot: u8,
-    staged: u8,
     engine: &crate::tx::TxEngine,
 ) -> Result<HostSchedulerReservation, SchedulerReserveError> {
-    reserve_non_aggregate_scheduler_at(retained, Some((pipe, slot, staged)), engine)
+    reserve_non_aggregate_scheduler_at(retained, Some((pipe, slot)), engine)
 }
 
 #[cfg(target_arch = "arm")]
 fn reserve_non_aggregate_scheduler_at(
     retained: &mut RetainedHostTx,
-    batch: Option<(u8, u8, u8)>,
+    batch: Option<(u8, u8)>,
     engine: &crate::tx::TxEngine,
 ) -> Result<HostSchedulerReservation, SchedulerReserveError> {
     if retained.phase != HostTxPhase::PasQueued {
@@ -1021,13 +1020,13 @@ fn reserve_non_aggregate_scheduler_at(
         return Err(SchedulerReserveError::LeaveQueued);
     };
 
-    let (slot, staged) = if let Some((batch_pipe, slot, staged)) = batch {
+    let slot = if let Some((batch_pipe, slot)) = batch {
         if batch_pipe != pipe {
             return Err(SchedulerReserveError::LeaveQueued);
         }
-        (slot & 3, staged)
+        slot & 3
     } else {
-        (pipes().pipe(pipe).producer.get() & 3, 0)
+        pipes().pipe(pipe).producer.get() & 3
     };
     let protected = context.protection.get();
     if protected.is_some() && batch.is_some() {
@@ -1050,7 +1049,6 @@ fn reserve_non_aggregate_scheduler_at(
     }
     let command = packet_ram::tx_command(usize::from(pipe), usize::from(slot)) as u32;
     let original_flags = context.flags.get();
-    let _ = staged;
 
     let original_ring_head = PAS_RING.take(ring_position);
     let mut flags = original_flags;

@@ -255,7 +255,7 @@ fn give_up_protected_pair(live: LiveTxSlot, pending_mask: u32) {
     pipe.apply_cursor(OrdinaryTxPipeCursorPlan::Recycle {
         next_head: (pipe.last.get() + 1) & 3,
     });
-    pipes.clear_retry_ownership();
+    pipes.end_retry(live.pipe, live.slot);
     Mmio.write(
         PIPE_IRQ_PENDING,
         0_u32.wrapping_sub(pending_mask.wrapping_add(0x10)),
@@ -286,9 +286,10 @@ pub(crate) fn service_tx_retry(backend: &mut SingleProbeMacBackend, owned_mask: 
     };
     // Vendor ownership transition: started -> retry-owned, then globally busy.
     slot.state.set(SlotState::RetryOwned);
+    pipes.begin_retry(pipe_index, current);
 
     if pipe.state.get() != PipeState::Armed {
-        slot.state.set(SlotState::StatusSeen);
+        pipes.end_retry(pipe_index, current);
         mmio.write(ring.inactive_sentinel(), PIPE_RETRY_INACTIVE_SENTINEL);
         mmio.write(
             PIPE_IRQ_PENDING,
@@ -363,7 +364,7 @@ pub(crate) fn service_tx_retry(backend: &mut SingleProbeMacBackend, owned_mask: 
             if current == last {
                 pipe.disarm();
             }
-            pipes.clear_retry_ownership();
+            pipes.end_retry(pipe_index, current);
             mmio.write(
                 PIPE_IRQ_PENDING,
                 0_u32.wrapping_sub(owned_mask.wrapping_add(0x10)),

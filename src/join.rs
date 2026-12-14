@@ -155,13 +155,13 @@ pub fn reset(
     radio: &mut crate::radio::Radio,
     interface: crate::vif::Interface,
 ) -> bool {
+    if crate::vif::is_active(interface.index()) && !crate::tx::probe_runtime_quiescent(engine) {
+        return false;
+    }
     engine.ba.reset();
     radio.reset_block_ack(crypto);
     if !crate::vif::is_active(interface.index()) {
         return true;
-    }
-    if !crate::tx::probe_runtime_quiescent(engine) {
-        return false;
     }
     crate::vif::teardown(interface);
     if crate::vif::any_active() {

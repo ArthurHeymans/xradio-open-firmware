@@ -627,7 +627,6 @@ impl HostTxDriver {
                 &mut retained_member,
                 pipe,
                 slot,
-                position as u8,
                 engine,
             ) {
                 Ok(reservation) => reservation,

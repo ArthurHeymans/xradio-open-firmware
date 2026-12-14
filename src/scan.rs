@@ -323,8 +323,8 @@ impl Scan {
             #[cfg(target_arch = "arm")]
             ScanPhase::Returning { interface } => {
                 match self.transition.service(crate::platform::timer_now()) {
-                    Ok(None) => return None,
-                    Ok(Some(_)) => {}
+                    Ok(false) => return None,
+                    Ok(true) => {}
                     Err(_) => self.hardware_status = 1,
                 }
                 if !crate::join::return_from_scan(interface) {
@@ -351,7 +351,8 @@ impl Scan {
         if self.hardware_status == 0 && !self.transition.is_idle() {
             let now = crate::platform::timer_now();
             match self.transition.service(now) {
-                Ok(Some(_result)) => {
+                Ok(false) => return None,
+                Ok(true) => {
                     let channel = self.channels[usize::from(self.current_channel_index)];
                     // Vendor arms the dwell after the transition has enabled RX.
                     let armed = crate::platform::timer_now();
@@ -368,7 +369,6 @@ impl Scan {
                     self.probe_round = 0;
                     self.probe_ssid_index = 0;
                 }
-                Ok(None) => return None,
                 Err(_) => {
                     self.hardware_status = 1;
                     self.probe_phase = ActiveProbePhase::Failed;
@@ -562,7 +562,7 @@ impl Scan {
         Some(length)
     }
 
-    fn complete_probe_at(&mut self, opportunity: ProbeOpportunity, status: u16, now: u32) -> bool {
+    fn complete_probe_at(&mut self, opportunity: ProbeOpportunity, now: u32) -> bool {
         if self.probe_generation != opportunity.generation
             || self.probe_phase != ActiveProbePhase::InFlight
             || self.if_id != opportunity.if_id
@@ -571,7 +571,6 @@ impl Scan {
             return false;
         }
 
-        let _ = status;
         self.probe_publication_budget = self.probe_publication_budget.saturating_sub(1);
         let ssid_count = self.num_ssids.max(1);
         self.probe_ssid_index = self.probe_ssid_index.wrapping_add(1);
@@ -593,13 +592,13 @@ impl Scan {
     }
 
     #[cfg(target_arch = "arm")]
-    pub fn complete_probe(&mut self, opportunity: ProbeOpportunity, status: u16) -> bool {
-        self.complete_probe_at(opportunity, status, crate::platform::timer_now())
+    pub fn complete_probe(&mut self, opportunity: ProbeOpportunity) -> bool {
+        self.complete_probe_at(opportunity, crate::platform::timer_now())
     }
 
     #[cfg(not(target_arch = "arm"))]
-    pub fn complete_probe(&mut self, opportunity: ProbeOpportunity, status: u16) -> bool {
-        self.complete_probe_at(opportunity, status, self.probe_deadline)
+    pub fn complete_probe(&mut self, opportunity: ProbeOpportunity) -> bool {
+        self.complete_probe_at(opportunity, self.probe_deadline)
     }
 
     /// The probe of `opportunity` could not go out yet: claim it again on a
@@ -657,7 +656,7 @@ impl Scan {
 
     pub fn channel_calibration(&self, index: usize) -> Option<Mode0ChannelCalibration> {
         let channel = self.channel(index)?;
-        crate::phy::calibration().mode0_channel_calibration(channel.number as u8)
+        crate::phy::with_calibration(|sdd| sdd.mode0_channel_calibration(channel.number as u8))
     }
 }
 
@@ -795,7 +794,7 @@ mod tests {
             });
         assert_eq!(first.generation, 7);
         assert_eq!(storage.probe_phase, ActiveProbePhase::InFlight);
-        assert!(storage.complete_probe_at(first, 0, 200));
+        assert!(storage.complete_probe_at(first, 200));
         assert_eq!(storage.probe_round, 1);
         assert_eq!(storage.probe_deadline, 200 + 2 * 0x400);
         assert_eq!(storage.probe_phase, ActiveProbePhase::WaitingForDelay);
@@ -809,7 +808,7 @@ mod tests {
                 channel: 0,
                 ssid_index: 0,
             });
-        assert!(storage.complete_probe_at(second, 0, 2300));
+        assert!(storage.complete_probe_at(second, 2300));
         assert_eq!(storage.probe_round, 2);
         assert_eq!(storage.probe_publication_budget, 0);
         assert_eq!(storage.probe_phase, ActiveProbePhase::Done);

@@ -48,7 +48,7 @@ fn cooperative_transition_waits_across_timer_wrap() {
         scheduler.state,
         TransitionState::Settling { deadline: 0x68, .. }
     ));
-    assert_eq!(scheduler.service(0x20), Ok(None));
+    assert_eq!(scheduler.service(0x20), Ok(false));
     assert!(!scheduler.is_idle());
 }
 

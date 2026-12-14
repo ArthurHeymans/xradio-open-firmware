@@ -685,7 +685,7 @@ fn fatal_postmortem_captures_pre_acknowledgement_ownership_state() {
     pipes.latched.set(2);
     pipes.current_pipe.set(1);
     pipes.current_slot.set(3);
-    pipes.pipe(0).slot(0).state.set(SlotState::RetryOwned);
+    pipes.begin_retry(0, 0);
     mmio.set(MAC_EVENT_READINESS, 0xffff_ffff);
     mmio.set(PIPE_IRQ_PENDING, 0x400);
     mmio.set(PIPE_IRQ_TRIGGER, 1 << 27);
@@ -840,7 +840,7 @@ fn single_frame_slot_accepts_both_ack_and_no_ack_frame_kinds() {
 }
 
 #[test]
-fn dot11_header_view_and_classification_make_split_boundaries_explicit() {
+fn dot11_header_layout_makes_descriptor_split_boundaries_explicit() {
     assert_eq!(core::mem::size_of::<Dot11FixedHeaderLayout>(), 24);
     assert_eq!(
         core::mem::offset_of!(Dot11FixedHeaderLayout, frame_control),
@@ -862,56 +862,6 @@ fn dot11_header_view_and_classification_make_split_boundaries_explicit() {
     assert_eq!(frame.address_2_halfword_unchecked(2), 0x0901_4ff6);
     assert_eq!(frame.sequence_control(), 0x0901_4ffe);
     assert_eq!(frame.field(24), 0x0901_5000);
-
-    assert_eq!(
-        classify_dot11_header(0x0008, false),
-        Dot11HeaderShape {
-            length: 24,
-            qos_data: false
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0088, false),
-        Dot11HeaderShape {
-            length: 26,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x8088, false),
-        Dot11HeaderShape {
-            length: 30,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0308, false),
-        Dot11HeaderShape {
-            length: 30,
-            qos_data: false
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0388, false),
-        Dot11HeaderShape {
-            length: 32,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x8388, false),
-        Dot11HeaderShape {
-            length: 36,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0088, true),
-        Dot11HeaderShape {
-            length: 24,
-            qos_data: false
-        }
-    );
 }
 
 #[test]
@@ -936,67 +886,6 @@ fn tx_frame_validation_rejects_short_frames_aliases_and_range_ends() {
     assert_eq!(
         validated_tx_frame(packet_ram::RUNTIME_CPU_END - 23, 24),
         None
-    );
-}
-
-#[test]
-fn dot11_header_shapes_keep_software_parsing_separate_from_descriptor_split() {
-    assert_eq!(core::mem::size_of::<Dot11FixedHeaderLayout>(), 24);
-    let frame = TxFrameAddress::new(0x0901_4fe8);
-    assert_eq!(frame.frame_control(), 0x0901_4fe8);
-    assert_eq!(frame.address_1(), 0x0901_4fec);
-    assert_eq!(frame.address_2_byte_unchecked(0), 0x0901_4ff2);
-    assert_eq!(frame.sequence_control(), 0x0901_4ffe);
-    assert_eq!(frame.field(24), 0x0901_5000);
-
-    assert_eq!(
-        classify_dot11_header(0x0008, false),
-        Dot11HeaderShape {
-            length: 24,
-            qos_data: false
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0308, false),
-        Dot11HeaderShape {
-            length: 30,
-            qos_data: false
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0088, false),
-        Dot11HeaderShape {
-            length: 26,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x8088, false),
-        Dot11HeaderShape {
-            length: 30,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0388, false),
-        Dot11HeaderShape {
-            length: 32,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x8388, false),
-        Dot11HeaderShape {
-            length: 36,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0088, true),
-        Dot11HeaderShape {
-            length: 24,
-            qos_data: false
-        }
     );
 }
 

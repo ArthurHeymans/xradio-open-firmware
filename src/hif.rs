@@ -282,7 +282,7 @@ pub(crate) fn try_activate(max_polls: u32) -> bool {
     let shared = tx_shared();
     let _ = shared.activation.get();
     for _ in 0..max_polls {
-        if shared.startup_status.get() & (1 << 10) == 0 {
+        if !shared.startup_status.is_set(HifStartup::WAIT) {
             return true;
         }
         core::hint::spin_loop();

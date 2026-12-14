@@ -187,6 +187,8 @@ pub(crate) struct Pipes {
     pub(crate) current_slot: Cell<u8>,
     /// Frames on hardware across all pipes.
     pub(crate) active_tx: Cell<u8>,
+    /// Slot currently owned by a retry, from rearm through completion/give-up.
+    retry_owner: Cell<Option<(u8, u8)>>,
 }
 
 impl Pipes {
@@ -197,6 +199,7 @@ impl Pipes {
             current_pipe: Cell::new(0),
             current_slot: Cell::new(0),
             active_tx: Cell::new(0),
+            retry_owner: Cell::new(None),
         }
     }
 
@@ -218,6 +221,13 @@ impl Pipes {
         record.current.set(hardware_slot);
         record.state.set(PipeState::Idle);
         record.ring.set(ring);
+        if self
+            .retry_owner
+            .get()
+            .is_some_and(|(owner_pipe, _)| owner_pipe == pipe & 3)
+        {
+            self.retry_owner.set(None);
+        }
     }
 
     /// Startup: clear the scheduler and watchdog state of every pipe.
@@ -226,26 +236,22 @@ impl Pipes {
             pipe.state.set(PipeState::Idle);
             pipe.watchdog.set(PIPE_WATCHDOG_RELOAD);
         }
+        self.retry_owner.set(None);
     }
 
     /// A retry owns a slot until it completes or gives up.
-    pub(crate) fn busy(&self) -> bool {
-        self.pipes.iter().any(|pipe| {
-            pipe.slots
-                .iter()
-                .any(|slot| slot.state.get() == SlotState::RetryOwned)
-        })
+    pub(crate) fn begin_retry(&self, pipe: u8, slot: u8) {
+        self.retry_owner.set(Some((pipe & 3, slot & 3)));
     }
 
-    /// End any retry ownership without changing which slot completed.
-    pub(crate) fn clear_retry_ownership(&self) {
-        for pipe in &self.pipes {
-            for slot in &pipe.slots {
-                if slot.state.get() == SlotState::RetryOwned {
-                    slot.state.set(SlotState::StatusSeen);
-                }
-            }
+    pub(crate) fn end_retry(&self, pipe: u8, slot: u8) {
+        if self.retry_owner.get() == Some((pipe & 3, slot & 3)) {
+            self.retry_owner.set(None);
         }
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.retry_owner.get().is_some()
     }
 }
 
@@ -638,7 +644,7 @@ fn retire_stuck_batch(pipe: u8, next_head: u8) {
         // A retry owned the slot and holds every pipe's ordinary status
         // back until a TX success it may never see now.
         if record.slot(slot).state.get() == SlotState::RetryOwned {
-            record.slot(slot).state.set(SlotState::StatusSeen);
+            pipes.end_retry(pipe, slot);
         }
         if record.slot(slot).frame.get().is_some() {
             let Some(live) = LiveTxSlot::new(pipes, pipe, slot) else {

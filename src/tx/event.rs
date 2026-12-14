@@ -466,23 +466,45 @@ pub(crate) fn service_mac_event_fifo(backend: &mut SingleProbeMacBackend, max_ev
 /// State TX keeps across MAC events: the PHY operation it drives around a
 /// scheduler pass, and the duration word whose sequence number advances when
 /// the frame that used it ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PhyOperation {
+    Off,
+    Stopped,
+    TxFinished,
+    Started,
+    TxProgrammed,
+    TxLocked,
+}
+
+impl PhyOperation {
+    const fn from_retained(state: crate::phy::PhyRetainedState) -> Self {
+        match state {
+            crate::phy::PhyRetainedState::Off => Self::Off,
+            crate::phy::PhyRetainedState::Idle => Self::Started,
+            crate::phy::PhyRetainedState::Programmed => Self::TxProgrammed,
+            crate::phy::PhyRetainedState::Locked => Self::TxLocked,
+        }
+    }
+}
+
 pub(crate) struct TxSequencing {
-    /// PHY operation: 1 stopped, 2 TX finished, 3 started, 4 TX programmed.
-    pub(crate) phy_operation: Cell<u8>,
+    pub(crate) phy_operation: Cell<PhyOperation>,
     /// `sequence_slot` names a duration word the next TX end advances.
     pub(crate) sequence_pending: Cell<bool>,
     pub(crate) sequence_slot: Cell<u8>,
 }
 
 static SEQUENCING: Global<TxSequencing> = Global::new(TxSequencing {
-    phy_operation: Cell::new(0),
+    phy_operation: Cell::new(PhyOperation::Off),
     sequence_pending: Cell::new(false),
     sequence_slot: Cell::new(0),
 });
 
 /// Records the PHY operation state the receive path leaves behind.
-pub fn set_phy_operation(state: u8) {
-    SEQUENCING.phy_operation.set(state);
+pub fn set_phy_operation(state: crate::phy::PhyRetainedState) {
+    SEQUENCING
+        .phy_operation
+        .set(PhyOperation::from_retained(state));
 }
 
 /// Command-3 path through `phy_state_cmd_dispatch` (Thumb `0x16fa0`): lock
@@ -546,7 +568,9 @@ pub fn start_phy_operation_1() {
     let global_state = &crate::phy::state().retained_state;
     let next = next_phy_operation_1_state(global_state.get());
     global_state.set(next);
-    SEQUENCING.phy_operation.set(next.code());
+    SEQUENCING
+        .phy_operation
+        .set(PhyOperation::from_retained(next));
     // The vendor also starts a 10 s PHY operation timeout here. Nothing in
     // this firmware handles its expiry, and timer 1 wakes the main loop.
 }
@@ -559,7 +583,7 @@ pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
     let current = pipe.current.get();
     let slot = pipe.slot(current);
 
-    pipes.clear_retry_ownership();
+    pipes.end_retry(pipe_index, current);
     slot.state.set(SlotState::Transmitted);
     slot.transmitted_at.set(crate::platform::timer_now());
     pipe.progressed();
@@ -611,9 +635,9 @@ pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
         }
     }
 
-    if SEQUENCING.phy_operation.get() == 4 {
+    if SEQUENCING.phy_operation.get() == PhyOperation::TxProgrammed {
         dispatch_phy_command_3();
-        SEQUENCING.phy_operation.set(2);
+        SEQUENCING.phy_operation.set(PhyOperation::TxFinished);
     }
 }
 
@@ -641,10 +665,10 @@ pub(crate) fn service_pipe_tx_start(pipe: u8) {
         record.slot(current).state.set(SlotState::Started);
         record.progressed();
         let context = live_slot.context.get();
-        if SEQUENCING.phy_operation.get() == 3
+        if SEQUENCING.phy_operation.get() == PhyOperation::Started
             && dispatch_phy_command_2() == crate::phy::PhyRetainedState::Programmed
         {
-            SEQUENCING.phy_operation.set(4);
+            SEQUENCING.phy_operation.set(PhyOperation::TxProgrammed);
         }
 
         if record.state.get() == PipeState::Armed
@@ -712,5 +736,5 @@ pub(crate) fn service_mac_irq_count_status(event_type: u8) {
 /// PHY command and scheduler-timer state must be exclusively owned.
 #[cfg(target_arch = "arm")]
 pub fn stop_phy_operation_7() {
-    SEQUENCING.phy_operation.set(1);
+    SEQUENCING.phy_operation.set(PhyOperation::Stopped);
 }

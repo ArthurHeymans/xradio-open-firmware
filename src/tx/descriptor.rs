@@ -194,33 +194,6 @@ pub(crate) fn validated_context_tx_frame(context: &TxContext) -> Option<TxFrameA
     validated_tx_frame(context.frame.get(), context.frame_length.get())
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Dot11HeaderShape {
-    pub(crate) length: u32,
-    pub(crate) qos_data: bool,
-}
-
-#[cfg(test)]
-pub(crate) fn classify_dot11_header(frame_control: u16, legacy_eapol: bool) -> Dot11HeaderShape {
-    let four_address = frame_control & 0x0300 == 0x0300;
-    let qos_data = !legacy_eapol && frame_control & 0x008f == 0x0088;
-    let base = if four_address {
-        30
-    } else {
-        u32::from(DOT11_FIXED_HEADER_LENGTH)
-    };
-    let qos_extension = if qos_data {
-        if frame_control & 0x8000 != 0 { 6 } else { 2 }
-    } else {
-        0
-    };
-    Dot11HeaderShape {
-        length: base + qos_extension,
-        qos_data,
-    }
-}
-
 #[repr(C)]
 pub(crate) struct TxDescriptorLayout {
     pub(crate) command: u32,

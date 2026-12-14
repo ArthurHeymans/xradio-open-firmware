@@ -84,12 +84,7 @@ pub struct RxKeyEpoch {
 }
 
 fn same_key_scope(a: &KeyRecord, b: &KeyRecord) -> bool {
-    a.if_id == b.if_id
-        && match (a.scope, b.scope) {
-            (KeyScope::Group { key_id: a }, KeyScope::Group { key_id: b }) => a == b,
-            (KeyScope::Pairwise { peer: a }, KeyScope::Pairwise { peer: b }) => a == b,
-            _ => false,
-        }
+    a.if_id == b.if_id && a.scope == b.scope
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -588,26 +583,18 @@ impl Crypto {
             (key.if_id == if_id && matches!(key.scope, KeyScope::Group { .. }))
                 .then_some(usize::from(slot))
         } else {
-            let mut best = None;
-            let mut mask = self.active_keys;
+            let mut mask = self.current_keys;
             while mask != 0 {
                 let index = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                let Some(key) = self.keys[index].as_ref() else {
-                    continue;
-                };
-                if key.is_pairwise_with(if_id, receiver)
-                    && best.is_none_or(|best: usize| {
-                        key.generation
-                            >= self.keys[best]
-                                .as_ref()
-                                .map_or(0, |best_key| best_key.generation)
-                    })
+                if self.keys[index]
+                    .as_ref()
+                    .is_some_and(|key| key.is_pairwise_with(if_id, receiver))
                 {
-                    best = Some(index);
+                    return Some(index);
                 }
             }
-            best
+            None
         }
     }
 
@@ -636,8 +623,7 @@ impl Crypto {
         key_id: u8,
         group_addressed: bool,
     ) -> Option<usize> {
-        let mut best = None;
-        let mut mask = self.active_keys;
+        let mut mask = self.current_keys;
         while mask != 0 {
             let index = mask.trailing_zeros() as usize;
             mask &= mask - 1;
@@ -649,18 +635,11 @@ impl Crypto {
             } else {
                 key_id == 0 && key.is_pairwise_with(if_id, transmitter)
             };
-            if matches
-                && best.is_none_or(|best: usize| {
-                    key.generation
-                        >= self.keys[best]
-                            .as_ref()
-                            .map_or(0, |best_key| best_key.generation)
-                })
-            {
-                best = Some(index);
+            if matches {
+                return Some(index);
             }
         }
-        best
+        None
     }
 
     /// Check authority before a decrypted frame can affect a reorder window.

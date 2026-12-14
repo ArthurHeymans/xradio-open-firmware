@@ -12,7 +12,7 @@ pub use calibration::*;
 pub use channel::*;
 
 use crate::global::Global;
-use core::cell::{Cell, UnsafeCell};
+use core::cell::{Cell, RefCell};
 use core::mem::MaybeUninit;
 use tock_registers::interfaces::{ReadWriteable, Readable};
 
@@ -23,13 +23,12 @@ use zerocopy::{Immutable, IntoBytes};
 pub enum CalibrationStage {
     Initial,
     Started,
-    PatternReady,
     Published,
 }
 
 impl CalibrationStage {
     const fn is_ready(self) -> bool {
-        matches!(self, Self::PatternReady | Self::Published)
+        matches!(self, Self::Published)
     }
 }
 
@@ -39,17 +38,6 @@ pub enum PhyRetainedState {
     Idle,
     Programmed,
     Locked,
-}
-
-impl PhyRetainedState {
-    pub const fn code(self) -> u8 {
-        match self {
-            Self::Off => 0,
-            Self::Idle => 3,
-            Self::Programmed => 4,
-            Self::Locked => 5,
-        }
-    }
 }
 
 /// Software PHY state. The firmware is single-threaded and never takes
@@ -179,24 +167,23 @@ pub fn state() -> &'static PhyState {
 
 /// Calibration from the host's SDD file, parsed when it arrives; kept apart
 /// from the PHY's runtime state.
-static CALIBRATION: Global<UnsafeCell<crate::configuration::SddCalibration>> =
-    Global::new(UnsafeCell::new(crate::configuration::SddCalibration::ZERO));
+static CALIBRATION: Global<RefCell<crate::configuration::SddCalibration>> =
+    Global::new(RefCell::new(crate::configuration::SddCalibration::ZERO));
 
-/// The parsed SDD calibration. The cooperative firmware loop is the only
-/// writer, and only [`calibrate`] mutates it; callers borrow it for the
-/// duration of one expression.
-pub fn calibration() -> &'static crate::configuration::SddCalibration {
-    // SAFETY: single-threaded cooperative loop; no caller holds this borrow
-    // across `calibrate`.
-    unsafe { &*CALIBRATION.get() }
+/// Borrow the parsed SDD calibration for one expression.
+pub fn with_calibration<R>(f: impl FnOnce(&crate::configuration::SddCalibration) -> R) -> R {
+    critical_section::with(|_| {
+        let calibration = CALIBRATION.borrow();
+        f(&calibration)
+    })
 }
 
 /// Take the calibration elements present in the SDD file `sdd`; the others
 /// keep their values, as the vendor's per-element callbacks do.
 pub fn calibrate(sdd: &[u8]) {
-    // SAFETY: see [`calibration`]; `calibrate` runs only from the command lane.
-    let calibration = unsafe { &mut *CALIBRATION.get() };
-    calibration.apply(sdd);
+    critical_section::with(|_| {
+        CALIBRATION.borrow_mut().apply(sdd);
+    });
     let element = |id| crate::configuration::sdd_element(sdd, id);
     let phy = state();
     if let Some(reference) = element(0xc5).and_then(|data| <[u8; 2]>::try_from(data).ok()) {
@@ -529,7 +516,7 @@ fn publish_completed_receive_state() {
         state = PhyRetainedState::Idle;
         self::state().retained_state.set(state);
     }
-    crate::tx::set_phy_operation(state.code());
+    crate::tx::set_phy_operation(state);
 }
 
 /// A station's doze: the receiver off (vendor `phy_enter_state3`), then the
@@ -723,7 +710,7 @@ fn rebuild_agc_table(correction: i16) {
 /// preparation; channel policy remains inactive while callbacks are diagnostic
 /// stubs.
 fn build_mode0_gain_tables() {
-    let correction = self::calibration().profiles[0].agc_correction;
+    let correction = self::with_calibration(|sdd| sdd.profiles[0].agc_correction);
     if AGC_TABLE_CACHE.correction.get() != Some(correction) {
         rebuild_agc_table(correction);
     }

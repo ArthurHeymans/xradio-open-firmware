@@ -436,20 +436,20 @@ fn dispatch_single_request(
             Request::Join(request) => {
                 let status = match request {
                     Ok(_) if scan.active_interface().is_some() => STATUS_FAILURE,
-                    Ok(join_request) => {
+                    Ok(join_request) => join::activate_sta(
+                        events,
+                        crypto,
+                        radio,
+                        configuration.station_id(),
+                        interface,
+                        &join_request,
+                    )
+                    .map(|_| {
                         power_save.reset();
-                        join::activate_sta(
-                            events,
-                            crypto,
-                            radio,
-                            configuration.station_id(),
-                            interface,
-                            &join_request,
-                        )
-                        .map(|_| beacons.join(join_request.beacon_interval))
-                        .map(|()| 0)
-                        .unwrap_or(STATUS_FAILURE)
-                    }
+                        beacons.join(join_request.beacon_interval);
+                    })
+                    .map(|()| 0)
+                    .unwrap_or(STATUS_FAILURE),
                     Err(_) => STATUS_FAILURE,
                 };
                 if status == 0 && request.is_ok_and(|request| request.wants_complete_indication()) {

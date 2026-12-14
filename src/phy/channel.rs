@@ -595,8 +595,9 @@ pub fn channel_tx_power_from_rate_table(
     channel: u8,
     second_column: bool,
 ) -> Result<i16, ChannelPowerError> {
-    let sdd = self::calibration();
-    Ok(channel_tx_power_from_sdd(sdd, channel, second_column))
+    Ok(self::with_calibration(|sdd| {
+        channel_tx_power_from_sdd(sdd, channel, second_column)
+    }))
 }
 
 /// Publish threshold and both channel TX-power values to the PHY software
@@ -610,13 +611,16 @@ pub fn publish_channel_power(channel: u8) -> Result<(i16, i16, i16), ChannelPowe
         1 => 0x31,
         _ => return Err(ChannelPowerError::InvalidThresholdTable),
     };
-    let sdd = self::calibration();
-    let threshold = sdd
-        .channel_threshold_correction(threshold_id, u16::from(channel))
-        .ok_or(ChannelPowerError::InvalidThresholdTable)?;
-    self::state().threshold.set(threshold as u16 as i16);
-    let first = channel_tx_power_from_sdd(sdd, channel, false);
-    let second = channel_tx_power_from_sdd(sdd, channel, true);
+    let (threshold, first, second) =
+        self::with_calibration(|sdd| -> Result<_, ChannelPowerError> {
+            let threshold = sdd
+                .channel_threshold_correction(threshold_id, u16::from(channel))
+                .ok_or(ChannelPowerError::InvalidThresholdTable)?;
+            self::state().threshold.set(threshold as u16 as i16);
+            let first = channel_tx_power_from_sdd(sdd, channel, false);
+            let second = channel_tx_power_from_sdd(sdd, channel, true);
+            Ok((threshold, first, second))
+        })?;
     set_channel_power_limits(first, second);
     Ok((threshold, first, second))
 }
@@ -829,8 +833,9 @@ pub(super) fn gain_computation_input(
     first_limit: i32,
     second_limit: i32,
 ) -> Result<GainComputationInput, GainProgrammingError> {
-    let sdd = self::calibration();
-    gain_computation_input_from(sdd, profile, rate, first_limit, second_limit)
+    self::with_calibration(|sdd| {
+        gain_computation_input_from(sdd, profile, rate, first_limit, second_limit)
+    })
 }
 
 pub(super) fn encoded_gain_words(gain_code: u16, rssi_value: u16) -> (u32, u32) {
@@ -860,37 +865,39 @@ pub fn program_all_tx_gain_slots(power_tenths_dbm: i32) -> Result<(), GainProgra
     }
     let requested_offset = gain_div(power_tenths_dbm.wrapping_shl(4), 10)?;
     let profile_index = usize::from(profile);
-    let sdd = self::calibration();
     let low_limit = i32::from(channel_power_limit(false));
     let high_limit = i32::from(channel_power_limit(true));
-    let mut cached_top = None;
-    for slot in 0..16usize {
-        let (entry, companion) = if slot >= 10
-            && let Some(words) = cached_top
-        {
-            words
-        } else {
-            let rate = (slot as u8).min(10);
-            let rate_limit = i32::from(sdd.profiles[profile_index].rate_limits[usize::from(rate)])
-                .wrapping_add(requested_offset);
-            let second_limit = rate_limit.min(if rate > 1 { high_limit } else { low_limit });
-            let result = compute_gain_entry(gain_computation_input_from(
-                sdd,
-                profile,
-                rate,
-                requested_offset,
-                second_limit,
-            )?)?;
-            let words = encoded_gain_words(result.gain_code, result.rssi_value);
-            if slot == 10 {
-                cached_top = Some(words);
-            }
-            words
-        };
-        write_u32(0x0abb_801c + slot * 4, entry);
-        write_u32(0x0abb_8400 + slot * 4, companion);
-    }
-    Ok(())
+    self::with_calibration(|sdd| -> Result<(), GainProgrammingError> {
+        let mut cached_top = None;
+        for slot in 0..16usize {
+            let (entry, companion) = if slot >= 10
+                && let Some(words) = cached_top
+            {
+                words
+            } else {
+                let rate = (slot as u8).min(10);
+                let rate_limit =
+                    i32::from(sdd.profiles[profile_index].rate_limits[usize::from(rate)])
+                        .wrapping_add(requested_offset);
+                let second_limit = rate_limit.min(if rate > 1 { high_limit } else { low_limit });
+                let result = compute_gain_entry(gain_computation_input_from(
+                    sdd,
+                    profile,
+                    rate,
+                    requested_offset,
+                    second_limit,
+                )?)?;
+                let words = encoded_gain_words(result.gain_code, result.rssi_value);
+                if slot == 10 {
+                    cached_top = Some(words);
+                }
+                words
+            };
+            write_u32(0x0abb_801c + slot * 4, entry);
+            write_u32(0x0abb_8400 + slot * 4, companion);
+        }
+        Ok(())
+    })
 }
 
 /// Prepare the profile-specific correction cache used by
@@ -1057,12 +1064,9 @@ pub(super) enum TransitionState {
     Idle,
     Settling {
         deadline: u32,
-        result: ChannelTransitionResult,
         calibration_max_polls: u32,
     },
-    AlreadyOnChannel {
-        result: ChannelTransitionResult,
-    },
+    AlreadyOnChannel,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1099,59 +1103,36 @@ impl ChannelTransitionScheduler {
             && crate::mac::low_mac().receive_state.get() == crate::mac::ReceiverState::Receiving
             && self::state().phase.get() == 2
         {
-            let (integer, fractional) = cached_pll_divider();
-            let result = ChannelTransitionResult {
-                divider: PllDivider {
-                    integer,
-                    fractional,
-                    register: integer.wrapping_shl(21) | fractional,
-                },
-                timing: 0,
-                temperature: TemperatureMeasurement {
-                    value: 0,
-                    accepted: false,
-                },
-                calibration_ran: false,
-                threshold: 0,
-                first_tx_power: 0,
-                second_tx_power: 0,
-                frequency_offset: 0,
-            };
-            self.state = TransitionState::AlreadyOnChannel { result };
+            self.state = TransitionState::AlreadyOnChannel;
             return Ok(());
         }
-        let result = begin_channel_transition(channel, calibration_max_polls)?;
+        let _ = begin_channel_transition(channel, calibration_max_polls)?;
         let deadline = crate::platform::timer_now().wrapping_add(0x78);
         self.state = TransitionState::Settling {
             deadline,
-            result,
             calibration_max_polls,
         };
         Ok(())
     }
 
-    /// Advances the timer-driven phase and returns the completed transition.
-    pub fn service(
-        &mut self,
-        now: u32,
-    ) -> Result<Option<ChannelTransitionResult>, ChannelTransitionError> {
+    /// Advances the timer-driven phase; `true` once the transition completed.
+    pub fn service(&mut self, now: u32) -> Result<bool, ChannelTransitionError> {
         match self.state {
-            TransitionState::AlreadyOnChannel { result } => {
+            TransitionState::AlreadyOnChannel => {
                 self.state = TransitionState::Idle;
-                Ok(Some(result))
+                Ok(true)
             }
-            TransitionState::Idle => Ok(None),
+            TransitionState::Idle => Ok(false),
             TransitionState::Settling {
                 deadline,
-                result,
                 calibration_max_polls,
             } => {
                 if (now.wrapping_sub(deadline) as i32) < 0 {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 finish_channel_transition(calibration_max_polls)?;
                 self.state = TransitionState::Idle;
-                Ok(Some(result))
+                Ok(true)
             }
         }
     }
@@ -1160,23 +1141,6 @@ impl ChannelTransitionScheduler {
     pub(super) fn begin_settling_for_test(&mut self, deadline: u32) {
         self.state = TransitionState::Settling {
             deadline,
-            result: ChannelTransitionResult {
-                divider: PllDivider {
-                    integer: 0,
-                    fractional: 0,
-                    register: 0,
-                },
-                timing: 0,
-                temperature: TemperatureMeasurement {
-                    value: 0,
-                    accepted: false,
-                },
-                calibration_ran: false,
-                threshold: 0,
-                first_tx_power: 0,
-                second_tx_power: 0,
-                frequency_offset: 0,
-            },
             calibration_max_polls: 0,
         };
     }
