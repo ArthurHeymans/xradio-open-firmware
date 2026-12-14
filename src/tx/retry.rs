@@ -120,7 +120,7 @@ pub(crate) fn rearm_single_frame(mac: &MacTx, live: LiveTxSlot, pending_mask: u3
 
     let flags = context.flags.get();
     if flags.rebuild_rate {
-        if is_aggregate_slot(live.pipe, live.slot) {
+        if is_aggregate_slot(mac, live.pipe, live.slot) {
             // An aggregate is retried whole at its rate; rebuilding would
             // replace it with its first member.
             let mut flags = flags;
@@ -239,7 +239,7 @@ fn rearm_protected_pair(mac: &MacTx, live: LiveTxSlot, pending_mask: u32) -> boo
 }
 
 #[cfg(target_arch = "arm")]
-fn give_up_protected_pair(live: LiveTxSlot, pending_mask: u32) {
+fn give_up_protected_pair(mac: &MacTx, live: LiveTxSlot, pending_mask: u32) {
     let pipes = pipes();
     let pipe = pipes.pipe(live.pipe);
     let Some(ring) = pipe.hardware_ring(live.pipe) else {
@@ -248,7 +248,7 @@ fn give_up_protected_pair(live: LiveTxSlot, pending_mask: u32) {
     Mmio.write(PIPE_IRQ_TRIGGER, (1_u32 << live.pipe) << 25);
     for slot in unfinished_slots(pipe.current.get(), pipe.last.get()) {
         if let Some(live) = LiveTxSlot::new(pipes, live.pipe, slot) {
-            complete_tx_pipe_slot(live, 0x0b);
+            complete_tx_pipe_slot(mac, live, 0x0b);
         }
         Mmio.write(ring.completion_word(), 1);
     }
@@ -332,7 +332,7 @@ pub(crate) fn service_tx_retry(mac: &MacTx, backend: &mut SingleProbeMacBackend,
             );
         }
         decision
-    } else if is_aggregate_slot(pipe_index, current) {
+    } else if is_aggregate_slot(mac, pipe_index, current) {
         // An aggregate slot cannot be rebuilt at a stepped-down rate in place,
         // and mutating only member 0's tx_rate/try_count desyncs it from the
         // rest of the A-MPDU. Complete the slot as failed so `aggregate::resolve`
@@ -346,7 +346,7 @@ pub(crate) fn service_tx_retry(mac: &MacTx, backend: &mut SingleProbeMacBackend,
         if decision == SingleTxRetryDecision::Rearm && rearm_protected_pair(mac, live, owned_mask) {
             return;
         }
-        give_up_protected_pair(live, owned_mask);
+        give_up_protected_pair(mac, live, owned_mask);
         return;
     }
     match decision {
@@ -356,7 +356,7 @@ pub(crate) fn service_tx_retry(mac: &MacTx, backend: &mut SingleProbeMacBackend,
             // follows `txp_fn_2441`.
             mmio.write(PIPE_IRQ_TRIGGER, (1_u32 << pipe_index) << 25);
             let last = pipe.last.get();
-            complete_tx_pipe_slot(live, 0x0b);
+            complete_tx_pipe_slot(mac, live, 0x0b);
             mmio.write(ring.completion_word(), 1);
 
             let next = current.wrapping_add(1) & 3;

@@ -9,7 +9,6 @@
 //! missing ones go back to the head of the PAS ring for another aggregate,
 //! then out alone under the host's retry policy.
 
-use crate::global::Global;
 use core::cell::Cell;
 
 use super::ampdu::MAX_MEMBERS;
@@ -53,17 +52,21 @@ impl Record {
     }
 }
 
-struct Aggregates {
+pub(crate) struct Aggregates {
     records: [Record; packet_ram::SOFTWARE_RECORD_COUNT],
 }
 
-static AGGREGATES: Global<Aggregates> = Global::new(Aggregates {
-    records: [const { Record::new() }; packet_ram::SOFTWARE_RECORD_COUNT],
-});
+impl Aggregates {
+    pub(crate) const fn new() -> Self {
+        Self {
+            records: [const { Record::new() }; packet_ram::SOFTWARE_RECORD_COUNT],
+        }
+    }
+}
 
-fn record_for(pipe: u8, slot: u8) -> Option<&'static Record> {
+fn record_for(aggregates: &Aggregates, pipe: u8, slot: u8) -> Option<&Record> {
     let key = pipe * 4 + slot;
-    AGGREGATES
+    aggregates
         .records
         .iter()
         .find(|record| record.slot.get() == Some(key))
@@ -74,8 +77,8 @@ fn software_record(index: usize) -> u32 {
 }
 
 /// Whether the slot holds an aggregate.
-pub(crate) fn is_aggregate_slot(pipe: u8, slot: u8) -> bool {
-    record_for(pipe, slot).is_some()
+pub(crate) fn is_aggregate_slot(mac: &MacTx, pipe: u8, slot: u8) -> bool {
+    record_for(&mac.aggregates, pipe, slot).is_some()
 }
 
 /// Publish `members` (queued QoS data of one TID and rate, in FIFO order) as
@@ -88,7 +91,9 @@ pub fn publish_aggregate(
     selector: u8,
 ) -> Result<u8, ProbeBuildError> {
     let count = members.len();
-    let (record_index, record) = AGGREGATES
+    let (record_index, record) = engine
+        .mac
+        .aggregates
         .records
         .iter()
         .enumerate()
@@ -278,8 +283,8 @@ pub const AGGREGATE_ATTEMPTS: u16 = 2;
 /// BlockAck arrived, a failure otherwise. Frees the slot; the members are
 /// resolved against a BlockAck the RX path already handed over, or wait for
 /// [`look_for_block_acks`] or the RX path to find theirs.
-pub(crate) fn complete_aggregate_slot(live: LiveTxSlot, status: u16) {
-    let Some(record) = record_for(live.pipe, live.slot) else {
+pub(crate) fn complete_aggregate_slot(mac: &MacTx, live: LiveTxSlot, status: u16) {
+    let Some(record) = record_for(&mac.aggregates, live.pipe, live.slot) else {
         crate::halt_always!();
     };
     record.slot.set(None);
@@ -290,7 +295,7 @@ pub(crate) fn complete_aggregate_slot(live: LiveTxSlot, status: u16) {
         crate::halt_always!();
     };
     match reply.complete(status == 0, crate::platform::timer_now()) {
-        ack::Completion::Resolved(bits) => resolve(record, bits),
+        ack::Completion::Resolved(bits) => resolve(mac, record, bits),
         ack::Completion::Waiting => record.reply.set(Some(reply)),
     }
 }
@@ -301,46 +306,49 @@ pub trait BlockAckLookahead {
 }
 
 /// Route a bounded number of FIFO BlockAcks to waiting or active owners.
-pub fn look_for_block_acks(fifo: &mut impl BlockAckLookahead) {
-    for _ in 0..AGGREGATES.records.len() {
+pub fn look_for_block_acks(engine: &TxEngine, fifo: &mut impl BlockAckLookahead) {
+    for _ in 0..engine.mac.aggregates.records.len() {
         let Some(block_ack) = fifo.next_block_ack() else {
             break;
         };
-        on_block_ack(block_ack);
+        on_block_ack(engine, block_ack);
     }
 }
 
 /// One cumulative bitmap may answer multiple aggregates of the same stream.
-pub fn on_block_ack(block_ack: ampdu::BlockAck) {
+pub fn on_block_ack(engine: &TxEngine, block_ack: ampdu::BlockAck) {
+    let mac = &engine.mac;
     ack::route(
         block_ack,
-        AGGREGATES.records.iter().map(|record| &record.reply),
+        mac.aggregates.records.iter().map(|record| &record.reply),
         |index, bits| {
-            resolve(&AGGREGATES.records[index], bits);
+            resolve(mac, &mac.aggregates.records[index], bits);
         },
     );
 }
 
 /// Once per main-loop pass: look again for BlockAcks still missing, and give
 /// up on those that do not come.
-pub fn tick(fifo: &mut impl BlockAckLookahead) {
-    look_for_block_acks(fifo);
-    for record in &AGGREGATES.records {
+pub fn tick(engine: &TxEngine, fifo: &mut impl BlockAckLookahead) {
+    look_for_block_acks(engine, fifo);
+    for record in &engine.mac.aggregates.records {
         if record
             .reply
             .get()
             .and_then(|reply| reply.wake_in(crate::platform::timer_now()))
             == Some(0)
         {
-            resolve(record, 0);
+            resolve(&engine.mac, record, 0);
         }
     }
 }
 
 /// Microseconds until [`tick`] gives up on a missing BlockAck. One that
 /// arrives wakes the loop as any received frame does.
-pub fn wake_in(now: u32) -> Option<u32> {
-    AGGREGATES
+pub fn wake_in(engine: &TxEngine, now: u32) -> Option<u32> {
+    engine
+        .mac
+        .aggregates
         .records
         .iter()
         .filter_map(|record| record.reply.get()?.wake_in(now))
@@ -349,7 +357,7 @@ pub fn wake_in(now: u32) -> Option<u32> {
 
 /// Settle every member: delivered ones complete, missing ones go back to the
 /// head of the PAS ring, oldest first.
-fn resolve(record: &Record, delivered: u16) {
+fn resolve(mac: &MacTx, record: &Record, delivered: u16) {
     record.reply.set(None);
     let members: [Option<ContextId>; MAX_MEMBERS] =
         core::array::from_fn(|index| record.members[index].take());
@@ -392,6 +400,6 @@ fn resolve(record: &Record, delivered: u16) {
             .auxiliary_state
             .set(context.auxiliary_state.get() | class_bits);
         context.terminal_status.set(status);
-        COMPLETION_RING.enqueue(id);
+        mac.completions.enqueue(id);
     }
 }

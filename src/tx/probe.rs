@@ -775,7 +775,7 @@ pub fn probe_runtime_quiescent(engine: &TxEngine) -> bool {
         && runtime.host_published.is_none()
         && contexts().internal_in_use() == 0
         && contexts().active_pas.get() == 0
-        && COMPLETION_RING.is_empty()
+        && engine.mac.completions.is_empty()
         && pipes().active_tx.get() == 0
 }
 

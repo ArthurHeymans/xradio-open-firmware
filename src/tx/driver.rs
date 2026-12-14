@@ -281,7 +281,7 @@ impl HostTxDriver {
     ) {
         let mut budget = SERVICE_BUDGET;
         self.scheduler_phy_started_this_pass = false;
-        tx::aggregate::tick(fifo);
+        tx::aggregate::tick(engine, fifo);
 
         // Service the shared MAC executor once, then route every completion
         // drained in that pass by its registered pipe/slot/frame-node owner.
@@ -297,7 +297,7 @@ impl HostTxDriver {
             }
             // An aggregate the MAC just finished may have its BlockAck in the
             // RX FIFO already: settle its members before the next batch.
-            tx::aggregate::look_for_block_acks(fifo);
+            tx::aggregate::look_for_block_acks(engine, fifo);
             let mut completion = tx::drain_host_class0_completions(engine);
             while let Some(completed) = completion {
                 self.route_hardware_completion(completed, &engine.ba);

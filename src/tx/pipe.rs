@@ -634,7 +634,7 @@ pub(crate) fn stop_pipe_ring<M: Hw>(mmio: &mut M, pipes: &Pipes, pipe: u8) -> Op
 /// # Safety
 /// The caller must exclusively own the pipe records and completion state.
 #[cfg(target_arch = "arm")]
-fn retire_stuck_batch(pipe: u8, next_head: u8) {
+fn retire_stuck_batch(mac: &MacTx, pipe: u8, next_head: u8) {
     if pipe >= 4 {
         crate::halt_always!();
     }
@@ -650,7 +650,7 @@ fn retire_stuck_batch(pipe: u8, next_head: u8) {
             let Some(live) = LiveTxSlot::new(pipes, pipe, slot) else {
                 crate::halt_always!();
             };
-            complete_tx_pipe_slot(live, 0x0b);
+            complete_tx_pipe_slot(mac, live, 0x0b);
         }
     }
     record.current.set(record.last.get());
@@ -675,7 +675,7 @@ pub const PROGRESS_WAIT_US: u32 = 100_000;
 /// response, or which the MAC has not moved on for [`PROGRESS_WAIT_US`].
 /// Returns the number of pipes recovered.
 #[cfg(target_arch = "arm")]
-pub fn service_response_timeouts(now: u32) -> u32 {
+pub fn service_response_timeouts(engine: &TxEngine, now: u32) -> u32 {
     let pipes = pipes();
     let mut recovered = 0;
     for index in 0..4_u8 {
@@ -690,7 +690,7 @@ pub fn service_response_timeouts(now: u32) -> u32 {
         if !unanswered && !stalled {
             continue;
         }
-        recover_pipe(pipes, index);
+        recover_pipe(&engine.mac, pipes, index);
         recovered += 1;
     }
     recovered
@@ -699,11 +699,11 @@ pub fn service_response_timeouts(now: u32) -> u32 {
 /// Stop a pipe's ring, fail the rest of its batch to the host and leave it
 /// ready for the next batch.
 #[cfg(target_arch = "arm")]
-fn recover_pipe(pipes: &Pipes, index: u8) {
+fn recover_pipe(mac: &MacTx, pipes: &Pipes, index: u8) {
     let Some(next_head) = stop_pipe_ring(&mut Mmio, pipes, index) else {
         crate::halt_always!();
     };
-    retire_stuck_batch(index, next_head);
+    retire_stuck_batch(mac, index, next_head);
     // Vendor `txp_fn_4155` reloads the counter after a recovery pass.
     pipes.pipe(index).watchdog.set(PIPE_WATCHDOG_RELOAD);
 }
@@ -755,7 +755,7 @@ pub const fn plan_pipe_watchdog(armed: bool, counter: i8) -> PipeWatchdogAction 
 /// # Safety
 /// Must run from the single-threaded firmware context that owns pipe state.
 #[cfg(target_arch = "arm")]
-pub fn service_pipe_watchdog_tick() {
+pub fn service_pipe_watchdog_tick(engine: &TxEngine) {
     let pipes = pipes();
     let mut nudge = false;
     let mut expired = false;
@@ -773,7 +773,7 @@ pub fn service_pipe_watchdog_tick() {
             }
             PipeWatchdogAction::Expired => {
                 expired = true;
-                recover_pipe(pipes, index);
+                recover_pipe(&engine.mac, pipes, index);
             }
         }
     }

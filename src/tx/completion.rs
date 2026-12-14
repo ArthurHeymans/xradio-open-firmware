@@ -1,7 +1,6 @@
 //! Frame completion: the completion ring, context return and the per-pipe
 //! publication and retry bookkeeping (`SingleProbeMacBackend`).
 
-use crate::global::Global;
 use core::cell::Cell;
 
 use super::*;
@@ -16,13 +15,14 @@ pub(crate) struct CompletionRing {
     entries: [Cell<Option<ContextId>>; COMPLETION_RING_CAPACITY],
 }
 
-pub(crate) static COMPLETION_RING: Global<CompletionRing> = Global::new(CompletionRing {
-    consumer: Cell::new(0),
-    producer: Cell::new(0),
-    entries: [const { Cell::new(None) }; COMPLETION_RING_CAPACITY],
-});
-
 impl CompletionRing {
+    pub(crate) const fn new() -> Self {
+        Self {
+            consumer: Cell::new(0),
+            producer: Cell::new(0),
+            entries: [const { Cell::new(None) }; COMPLETION_RING_CAPACITY],
+        }
+    }
     pub(crate) fn enqueue(&self, context: ContextId) {
         let producer = self.producer.get();
         self.entries[usize::from(producer)].set(Some(context));
@@ -345,7 +345,7 @@ fn service_mac_runtime(mac: &MacTx, backend: &mut SingleProbeMacBackend, max_eve
     if readiness as i32 >= 0 {
         service_mac_event_fifo(mac, backend, max_events);
     }
-    service_completion_drain(backend);
+    service_completion_drain(mac, backend);
 }
 
 /// Service the MAC for the firmware's own frame and hand back its
@@ -375,7 +375,7 @@ pub fn service_host_class0_runtime(
 /// resolved against a BlockAck), and hand back one.
 #[cfg(target_arch = "arm")]
 pub fn drain_host_class0_completions(engine: &mut TxEngine) -> Option<HostClass0Completion> {
-    service_completion_drain(&mut engine.probe.backend);
+    service_completion_drain(&engine.mac, &mut engine.probe.backend);
     engine.probe.backend.take_completion()
 }
 
@@ -389,9 +389,9 @@ pub fn take_host_class0_completion(engine: &mut TxEngine) -> Option<HostClass0Co
 /// `txp_fn_2441` (`0x91ec`) for a non-aggregate slot: stamp the frame with
 /// its final status and queue it for completion.
 #[cfg(target_arch = "arm")]
-pub(crate) fn complete_tx_pipe_slot(slot: LiveTxSlot, status: u16) {
-    if is_aggregate_slot(slot.pipe, slot.slot) {
-        return complete_aggregate_slot(slot, status);
+pub(crate) fn complete_tx_pipe_slot(mac: &MacTx, slot: LiveTxSlot, status: u16) {
+    if is_aggregate_slot(mac, slot.pipe, slot.slot) {
+        return complete_aggregate_slot(mac, slot, status);
     }
     let pipes = pipes();
     let Some(id) = retire_command_slot(pipes, slot.pipe, slot.slot) else {
@@ -403,7 +403,7 @@ pub(crate) fn complete_tx_pipe_slot(slot: LiveTxSlot, status: u16) {
         .auxiliary_state
         .set(context.auxiliary_state.get() | class_bits);
     context.terminal_status.set(status);
-    COMPLETION_RING.enqueue(id);
+    mac.completions.enqueue(id);
 }
 
 /// Completion drain (`tx_complete_tala_adapt`, `0xd254`). Every frame in the
@@ -411,9 +411,9 @@ pub(crate) fn complete_tx_pipe_slot(slot: LiveTxSlot, status: u16) {
 /// vendor TALA A-MPDU length adaptation that shares this routine is not
 /// ported: nothing aggregates.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_completion_drain(backend: &mut SingleProbeMacBackend) {
+pub(crate) fn service_completion_drain(mac: &MacTx, backend: &mut SingleProbeMacBackend) {
     let contexts = contexts();
-    for id in COMPLETION_RING.drain() {
+    for id in mac.completions.drain() {
         let context = id.get();
         context.completion_flags.set(context.auxiliary_state.get());
         contexts

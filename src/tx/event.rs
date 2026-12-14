@@ -255,7 +255,7 @@ pub fn enter_mac_fatal_quiescence(event: MacEvent, saved_scheduler_word: Schedul
 /// Pipe records, frame nodes, completion state, and MMIO must be valid and
 /// exclusively owned by the caller.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_txp_pipe_tx_status(status: u8) {
+pub(crate) fn service_txp_pipe_tx_status(mac: &MacTx, status: u8) {
     let pipes = pipes();
     let pipe_index = pipes.latched.get() & 3;
     let pipe = pipes.pipe(pipe_index);
@@ -299,7 +299,7 @@ pub(crate) fn service_txp_pipe_tx_status(status: u8) {
             QUEUE_TO_ACCESS_CATEGORY[usize::from(pipe_index)],
         );
     }
-    complete_tx_pipe_slot(live, 0);
+    complete_tx_pipe_slot(mac, live, 0);
     if slot.prefix.get() == Some(super::Protection::Rts) {
         // The status of an RTS slot is its CTS.
         crate::counters::bump(crate::counters::Counter::RtsSuccess);
@@ -330,7 +330,7 @@ pub(crate) fn service_tx_status(
         }
 
         if !(event.event_type == 0x39 && status == 6) {
-            service_txp_pipe_tx_status(status);
+            service_txp_pipe_tx_status(mac, status);
         }
         if !event.pipe_service_marker || pending_mask == 0 {
             return;
@@ -381,7 +381,7 @@ pub(crate) fn service_pipe_phase(
                     // mismatch count with every success, so only mismatches
                     // in a row force a retry.
                     backend.mismatch[usize::from(pipe & 3)] = 0;
-                    service_pipe_tx_success(pipe);
+                    service_pipe_tx_success(mac, pipe);
                 }
             }
             _ => {}
@@ -540,7 +540,7 @@ pub fn start_phy_operation_1() {
 
 /// Pipe TX success (`0x9cdc`): the MAC finished the current slot.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
+pub(crate) fn service_pipe_tx_success(mac: &MacTx, pipe_index: u8) {
     let pipes = pipes();
     let pipe = pipes.pipe(pipe_index);
     let current = pipe.current.get();
@@ -578,7 +578,7 @@ pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
             let mut index = pipe.producer.get();
             loop {
                 if let Some(live) = LiveTxSlot::new(pipes, pipe_index, index) {
-                    complete_tx_pipe_slot(live, 0);
+                    complete_tx_pipe_slot(mac, live, 0);
                 } else if pipe.slot(index).prefix.get().is_none() {
                     crate::halt_always!();
                 }
@@ -592,7 +592,7 @@ pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
         } else {
             // A CTS-to-self needs no response, but is not a host completion.
             if slot.prefix.get().is_some() {
-                complete_tx_pipe_slot(current_slot, 0);
+                complete_tx_pipe_slot(mac, current_slot, 0);
             }
             pipe.current.set(current.wrapping_add(1) & 3);
         }

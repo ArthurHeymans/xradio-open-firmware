@@ -169,7 +169,7 @@ impl Firmware {
         let timed = [
             self.beacons.wake_in(now),
             self.tx_engine.ba.wake_in(now),
-            tx::aggregate::wake_in(now),
+            tx::aggregate::wake_in(self.tx_engine, now),
             self.scan.wake_in(now),
             self.ap.wake_in(self.configuration.has_beacon()),
             self.power_save.wake_in(now),
@@ -296,9 +296,9 @@ impl Firmware {
             // it only runs from a delivered status.
             if now.wrapping_sub(self.last_watchdog_tick) >= WATCHDOG_PERIOD_US {
                 self.last_watchdog_tick = now;
-                tx::service_pipe_watchdog_tick();
+                tx::service_pipe_watchdog_tick(self.tx_engine);
             }
-            tx::service_response_timeouts(now);
+            tx::service_response_timeouts(self.tx_engine, now);
         }
     }
 
@@ -677,7 +677,7 @@ impl Firmware {
                 if let Some(indication) = self.radio.poll_joined_indication(
                     if_id,
                     channel,
-                    &self.tx_engine.ba,
+                    self.tx_engine,
                     &mut self.beacons,
                     &mut self.power_save,
                     self.crypto,

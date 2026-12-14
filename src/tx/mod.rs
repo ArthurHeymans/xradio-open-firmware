@@ -96,6 +96,10 @@ pub(crate) struct MacTx {
     pub(crate) sequences: SequenceCounters,
     #[cfg(target_arch = "arm")]
     pub(crate) tbtt_events: core::cell::Cell<u32>,
+    #[cfg(target_arch = "arm")]
+    pub(crate) completions: CompletionRing,
+    #[cfg(target_arch = "arm")]
+    pub(crate) aggregates: aggregate::Aggregates,
 }
 
 impl MacTx {
@@ -108,6 +112,10 @@ impl MacTx {
             sequences: SequenceCounters::new(),
             #[cfg(target_arch = "arm")]
             tbtt_events: core::cell::Cell::new(0),
+            #[cfg(target_arch = "arm")]
+            completions: CompletionRing::new(),
+            #[cfg(target_arch = "arm")]
+            aggregates: aggregate::Aggregates::new(),
         }
     }
 }

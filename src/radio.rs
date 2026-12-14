@@ -795,7 +795,7 @@ impl Radio {
         &mut self,
         if_id: u8,
         active_channel: u16,
-        block_ack: &crate::tx::ba::PeerSessions,
+        tx: &crate::tx::TxEngine,
         beacons: &mut crate::beacon_loss::BeaconMonitor,
         power_save: &mut crate::power_save::StationPowerSave,
         crypto: &mut Crypto,
@@ -821,7 +821,7 @@ impl Radio {
                         claimed,
                         if_id,
                         active_channel,
-                        block_ack,
+                        tx,
                         beacons,
                         power_save,
                         crypto,
@@ -857,7 +857,7 @@ impl Radio {
             fifo,
             if_id,
             active_channel,
-            Some((block_ack, &mut *sessions)),
+            Some((tx, &mut *sessions)),
             Some((&mut *beacons, &mut *power_save, now)),
         )?;
         match advance(
@@ -876,7 +876,7 @@ impl Radio {
                 claimed,
                 if_id,
                 active_channel,
-                block_ack,
+                tx,
                 beacons,
                 power_save,
                 crypto,
@@ -903,7 +903,7 @@ fn admit_and_prefetch(
     claimed: Claimed,
     if_id: u8,
     active_channel: u16,
-    block_ack: &crate::tx::ba::PeerSessions,
+    tx: &crate::tx::TxEngine,
     beacons: &mut crate::beacon_loss::BeaconMonitor,
     power_save: &mut crate::power_save::StationPowerSave,
     crypto: &mut Crypto,
@@ -922,7 +922,7 @@ fn admit_and_prefetch(
         fifo,
         if_id,
         active_channel,
-        Some((block_ack, sessions)),
+        Some((tx, sessions)),
         Some((beacons, power_save, now)),
     ) {
         *in_flight = match advance(
@@ -1155,10 +1155,7 @@ fn claim_frame(
     fifo: &mut Fifo,
     if_id: u8,
     active_channel: u16,
-    mut joined: Option<(
-        &crate::tx::ba::PeerSessions,
-        &mut RxBlockAck<PendingIndication>,
-    )>,
+    mut joined: Option<(&crate::tx::TxEngine, &mut RxBlockAck<PendingIndication>)>,
     mut beacons: Option<(
         &mut crate::beacon_loss::BeaconMonitor,
         &mut crate::power_save::StationPowerSave,
@@ -1356,16 +1353,19 @@ fn claim_frame(
         if let Some(received) = crate::tx::ampdu::parse_block_ack(frame) {
             if fifo.block_ack.take(consumer, producer, consumer, next) {
                 #[cfg(target_arch = "arm")]
-                crate::tx::aggregate::on_block_ack(received);
+                if let Some((tx, _)) = &joined {
+                    crate::tx::aggregate::on_block_ack(tx, received);
+                }
             }
             let _ = received;
             fifo.release(token);
             continue;
         }
 
-        if let Some((block_ack, sessions)) = &mut joined
+        if let Some((tx, sessions)) = &mut joined
             && let Some(own) = own_mac
         {
+            let block_ack = &tx.ba;
             // An access point's peer is whichever station sent the frame.
             let peer = match (
                 ap_peer,
