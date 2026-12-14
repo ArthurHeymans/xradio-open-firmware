@@ -23,8 +23,8 @@ pub struct AccessPoint {
 struct Bss {
     interface: u8,
     interval_us: u64,
-    /// While beaconing: the beacon frame's packet-RAM buffer.
-    beacon_buffer: Option<u32>,
+    /// While beaconing: the leased packet-RAM buffer for the beacon frame.
+    beacon_lease: Option<crate::tx::BeaconLease>,
     /// The beacon in the MAC: its TBTT, the TBTT event count when it was
     /// armed, and whether it announces buffered group frames.
     armed: Option<(u64, u32, bool)>,
@@ -64,13 +64,13 @@ impl AccessPoint {
     ) -> Result<(), ApError> {
         let own_mac = crate::join::validate_ap_start(engine, station_id, interface, request)
             .map_err(ApError::Join)?;
-        self.stop();
+        self.stop(engine);
         crate::join::activate_ap(engine, crypto, radio, own_mac, interface, request)
             .map_err(ApError::Join)?;
         self.bss = Some(Bss {
             interface: interface.index(),
             interval_us: u64::from(request.beacon_interval.max(1)) * 1024,
-            beacon_buffer: None,
+            beacon_lease: None,
             armed: None,
             multicast_start_owed: false,
         });
@@ -79,7 +79,11 @@ impl AccessPoint {
 
     /// BEACON_TRANSMIT: beacon or stop beaconing. Stopping is idempotent.
     #[cfg(target_arch = "arm")]
-    pub fn set_beaconing(&mut self, enable: bool) -> Result<(), ApError> {
+    pub fn set_beaconing(
+        &mut self,
+        engine: &crate::tx::TxEngine,
+        enable: bool,
+    ) -> Result<(), ApError> {
         let Some(bss) = self.bss.as_mut() else {
             return if enable {
                 Err(ApError::NotStarted)
@@ -87,24 +91,22 @@ impl AccessPoint {
                 Ok(())
             };
         };
-        match (enable, bss.beacon_buffer) {
-            (true, None) => {
-                let buffer = crate::tx::contexts()
-                    .reserve_beacon_buffer()
-                    .ok_or(ApError::Busy)?;
-                bss.beacon_buffer = Some(buffer);
+        match (enable, bss.beacon_lease.is_some()) {
+            (true, false) => {
+                let lease = engine.lease_beacon_buffer().ok_or(ApError::Busy)?;
+                bss.beacon_lease = Some(lease);
                 crate::mac::start_beaconing(0);
             }
-            (false, Some(_)) => bss.stop_beaconing(),
+            (false, true) => bss.stop_beaconing(engine),
             _ => {}
         }
         Ok(())
     }
 
     /// RESET: no longer an access point.
-    pub fn stop(&mut self) {
+    pub fn stop(&mut self, engine: &crate::tx::TxEngine) {
         if let Some(mut bss) = self.bss.take() {
-            bss.stop_beaconing();
+            bss.stop_beaconing(engine);
         }
     }
 
@@ -118,7 +120,11 @@ impl AccessPoint {
         let Some(bss) = self.bss.as_mut() else {
             return;
         };
-        let Some(buffer) = bss.beacon_buffer else {
+        let Some(buffer) = bss
+            .beacon_lease
+            .as_ref()
+            .map(crate::tx::BeaconLease::buffer)
+        else {
             return;
         };
         let Some(tbtt) = bss.prepare_at(crate::mac::tsf(), tbtt_events) else {
@@ -150,10 +156,7 @@ impl AccessPoint {
     /// Microseconds until [`Self::service`] has work.
     #[cfg(target_arch = "arm")]
     pub fn wake_in(&self, has_beacon_template: bool) -> Option<u32> {
-        let bss = self
-            .bss
-            .as_ref()
-            .filter(|bss| bss.beacon_buffer.is_some())?;
+        let bss = self.bss.as_ref().filter(|bss| bss.beacon_lease.is_some())?;
         let tsf = crate::mac::tsf();
         let due = match bss.armed {
             Some((tbtt, ..)) => tbtt + EVENT_TIMEOUT_US,
@@ -183,11 +186,11 @@ impl Bss {
         (tbtt - tsf <= PREPARE_US).then_some(tbtt)
     }
 
-    fn stop_beaconing(&mut self) {
-        if self.beacon_buffer.take().is_some() {
+    fn stop_beaconing(&mut self, engine: &crate::tx::TxEngine) {
+        if let Some(lease) = self.beacon_lease.take() {
             #[cfg(target_arch = "arm")]
             crate::mac::disarm_beacon();
-            crate::tx::contexts().release_beacon_buffer();
+            engine.release_beacon_buffer(lease);
         }
         self.armed = None;
         self.multicast_start_owed = false;
@@ -223,10 +226,11 @@ mod tests {
 
     #[test]
     fn multicast_belongs_to_one_beaconing_lifetime() {
+        let engine = crate::tx::TxEngine::new();
         let mut b = Bss {
             interface: 0,
             interval_us: 102_400,
-            beacon_buffer: None,
+            beacon_lease: None,
             armed: None,
             multicast_start_owed: false,
         };
@@ -238,7 +242,7 @@ mod tests {
         b.armed = Some((204_800, 7, true));
         b.prepare_at(204_801, 8);
         assert!(b.multicast_start_owed);
-        b.stop_beaconing(); // output still blocked
+        b.stop_beaconing(&engine); // output still blocked
         b.prepare_at(307_199, 8);
         assert!(!b.multicast_start_owed);
         b.armed = Some((307_200, 8, false));

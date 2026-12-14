@@ -543,6 +543,7 @@ impl Firmware {
             return;
         }
         let host_tx_driver = &mut *self.host_tx_driver;
+        let tx_engine = &*self.tx_engine;
         let _ = self
             .transport
             .publish_with_deferred_releases(|output, release_token| {
@@ -550,7 +551,8 @@ impl Firmware {
                     crate::halt_always!();
                 };
                 for index in 0..count {
-                    let Some((confirmation, release)) = host_tx_driver.take_confirmation() else {
+                    let Some((confirmation, release)) = host_tx_driver.take_confirmation(tx_engine)
+                    else {
                         crate::halt_always!();
                     };
                     if encode_tx_confirm_entry(

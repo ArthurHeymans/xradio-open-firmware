@@ -299,7 +299,7 @@ pub(crate) fn service_txp_pipe_tx_status(mac: &MacTx, status: u8) {
     if slot.prefix.get().is_none() {
         let _ = crate::backoff::reset(
             crate::backoff::banks(),
-            live.context.get().interface.get(),
+            mac.context(live.context).interface.get(),
             QUEUE_TO_ACCESS_CATEGORY[usize::from(pipe_index)],
         );
     }
@@ -414,7 +414,7 @@ pub(crate) fn service_mac_event(mac: &MacTx, backend: &mut SingleProbeMacBackend
         };
         if event.pipe_service_marker && saved.raw() & 0x0000_f0ff != 0 {
             execute_mac_pipe_service(&mut Mmio, &mac.pipes, saved, |descriptor, frame| {
-                backend.program_random_backoff(&mac.retry_random, descriptor, frame)
+                backend.program_random_backoff(&mac.contexts, &mac.retry_random, descriptor, frame)
             });
         }
         if let Some(status) = event.completion_status() {
@@ -565,7 +565,7 @@ pub(crate) fn service_pipe_tx_success(mac: &MacTx, pipe_index: u8) {
         let Some(current_slot) = LiveTxSlot::new(pipes, pipe_index, current) else {
             crate::halt_always!();
         };
-        let context = current_slot.context.get();
+        let context = mac.context(current_slot.context);
         let flags = context.flags.get();
         if slot.prefix.get().is_none()
             && success_marker_resets_backoff(pipe_state, retry_rate, flags)
@@ -632,7 +632,7 @@ pub(crate) fn service_pipe_tx_start(mac: &MacTx, pipe: u8) {
 
         record.slot(current).state.set(SlotState::Started);
         record.progressed();
-        let context = live_slot.context.get();
+        let context = mac.context(live_slot.context);
         let operation = &crate::phy::state().operation;
         if operation.get() == crate::phy::PhyOperation::Started
             && dispatch_phy_command_2() == crate::phy::PhyRetainedState::Programmed

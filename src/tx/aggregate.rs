@@ -99,9 +99,12 @@ pub fn publish_aggregate(
         .enumerate()
         .find(|(_, record)| record.slot.get().is_none() && record.members[0].get().is_none())
         .ok_or(ProbeBuildError::PipeSlotBusy)?;
+    let contexts = &engine.mac.contexts;
     if !(2..=MAX_MEMBERS).contains(&count)
         || pipe >= 4
-        || members.iter().any(|id| blocks_aggregation(id.get()))
+        || members
+            .iter()
+            .any(|&id| blocks_aggregation(contexts.get(id)))
     {
         return Err(ProbeBuildError::UnsupportedPublicationShape);
     }
@@ -111,7 +114,7 @@ pub fn publish_aggregate(
     }
     let slot = pipe_record.producer.get() & 3;
     let first = members[0];
-    let context = first.get();
+    let context = contexts.get(first);
     let rate = context.tx_rate.get();
     // Snapshot identity before touching the PAS ring or publishing anything.
     let frame = context.frame.get() as usize;
@@ -122,12 +125,13 @@ pub fn publish_aggregate(
     if crate::vif::link_peer(context.interface.get(), context.host_link.get()) != Some(peer) {
         return Err(ProbeBuildError::UnsupportedPublicationShape);
     }
-    let (tid, _) = qos_sequence(first).ok_or(ProbeBuildError::UnsupportedPublicationShape)?;
+    let (tid, _) =
+        qos_sequence(contexts, first).ok_or(ProbeBuildError::UnsupportedPublicationShape)?;
     let mut sequences = [0; MAX_MEMBERS];
     for (sequence, &member) in sequences.iter_mut().zip(members) {
         let (member_tid, seq) =
-            qos_sequence(member).ok_or(ProbeBuildError::UnsupportedPublicationShape)?;
-        let member_frame = member.get().frame.get() as usize;
+            qos_sequence(contexts, member).ok_or(ProbeBuildError::UnsupportedPublicationShape)?;
+        let member_frame = contexts.get(member).frame.get() as usize;
         if member_tid != tid
             || (member != first && peer != core::array::from_fn(|i| read_u8(member_frame + 4 + i)))
         {
@@ -152,7 +156,7 @@ pub fn publish_aggregate(
         *entry = ampdu::Member {
             frame_state: host_descriptor_address(id)
                 .ok_or(ProbeBuildError::UnsupportedPublicationShape)?,
-            frame_length: id.get().frame_length.get(),
+            frame_length: contexts.get(id).frame_length.get(),
         };
     }
     let stream = ampdu::command_stream(&list[..count], selector, spacing)
@@ -170,10 +174,10 @@ pub fn publish_aggregate(
         taken[index] = Some(ring);
         // Vendor kind 1 does not prepend CTS-to-self. Keep aggregation
         // available in an ERP-protected BSS; singles reapply policy at reserve.
-        if !omit_aggregate_cts(id.get()) {
+        if !omit_aggregate_cts(contexts.get(id)) {
             crate::halt_always!();
         }
-        if let Err(error) = build_host_frame_descriptor(id) {
+        if let Err(error) = build_host_frame_descriptor(contexts, id) {
             failure = Some(error);
             break;
         }
@@ -196,8 +200,8 @@ pub fn publish_aggregate(
     // Vendor `txq_try_append_to_aggregate` marks every member 0x20: the PHY
     // control word then selects aggregation (6 instead of 2), and a retry
     // keeps the member at an HT rate.
-    for member in members {
-        let context = member.get();
+    for &member in members {
+        let context = contexts.get(member);
         let mut flags = context.flags.get();
         flags.aggregate = true;
         context.flags.set(flags);
@@ -260,8 +264,8 @@ pub fn publish_aggregate(
     ) {
         cell.set(member);
     }
-    for member in members {
-        member.get().aggregate_slot.set(pipe * 4 + slot);
+    for &member in members {
+        contexts.get(member).aggregate_slot.set(pipe * 4 + slot);
     }
 
     if let Err(error) = publish_host_class0_slot(engine, first, pipe, slot, BatchPosition::Only) {
@@ -375,7 +379,7 @@ fn resolve(mac: &MacTx, record: &Record, delivered: u16) {
         if let (Some(id), Some(status)) = (member, status)
             && *status == REQUEUED
         {
-            let context = id.get();
+            let context = mac.context(*id);
             let rate = context.tx_rate.get();
             if let Some(rate_try) = context.rate_try.get(usize::from(rate >> 3)) {
                 let shift = u32::from((rate & 7) * 4);
@@ -394,7 +398,7 @@ fn resolve(mac: &MacTx, record: &Record, delivered: u16) {
         .zip(statuses)
         .filter_map(|(id, status)| Some((id?, status?)))
     {
-        let context = id.get();
+        let context = mac.context(id);
         let class_bits = context.flags.get().completion_class_bits();
         context
             .auxiliary_state

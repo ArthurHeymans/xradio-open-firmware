@@ -8,7 +8,6 @@
 //! (class 6: probes and host management frames), each with its own packet-RAM
 //! buffer. A [`ContextId`] names a slab entry.
 
-use crate::global::Global;
 use core::cell::Cell;
 
 use super::*;
@@ -123,10 +122,6 @@ impl ContextId {
     pub const fn index(self) -> usize {
         self.0 as usize
     }
-
-    pub(crate) fn get(self) -> &'static TxContext {
-        &contexts().all[usize::from(self.0)]
-    }
 }
 
 pub(crate) struct TxContext {
@@ -234,6 +229,20 @@ impl TxContext {
     }
 }
 
+/// Exclusive lease on the last internal context's packet-RAM buffer for AP
+/// beaconing. Returned via [`TxEngine::release_beacon_buffer`].
+#[must_use]
+#[derive(Debug)]
+pub struct BeaconLease {
+    buffer: u32,
+}
+
+impl BeaconLease {
+    pub const fn buffer(&self) -> u32 {
+        self.buffer
+    }
+}
+
 pub(crate) struct Contexts {
     all: [TxContext; CONTEXT_COUNT],
     /// Contexts queued for or owned by the MAC.
@@ -243,23 +252,25 @@ pub(crate) struct Contexts {
     beacon_reserved: Cell<bool>,
 }
 
-static CONTEXTS: Global<Contexts> = Global::new(Contexts {
-    all: [const { TxContext::new() }; CONTEXT_COUNT],
-    active_pas: Cell::new(0),
-    beacon_reserved: Cell::new(false),
-});
-
 /// Room for a frame in an internal context's buffer.
 pub(crate) const INTERNAL_FRAME_CAPACITY: usize = TX_BUFFER_SIZE - 0x40;
 
-pub(crate) fn contexts() -> &'static Contexts {
-    &CONTEXTS
-}
-
 impl Contexts {
+    pub(crate) const fn new() -> Self {
+        Self {
+            all: [const { TxContext::new() }; CONTEXT_COUNT],
+            active_pas: Cell::new(0),
+            beacon_reserved: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn get(&self, id: ContextId) -> &TxContext {
+        &self.all[usize::from(id.0)]
+    }
+
     fn allocate(&self, ids: impl Iterator<Item = ContextId>) -> Option<ContextId> {
-        let id = ids.into_iter().find(|id| id.get().is_free())?;
-        id.get().terminal_status.set(STATUS_PENDING);
+        let id = ids.into_iter().find(|&id| self.get(id).is_free())?;
+        self.get(id).terminal_status.set(STATUS_PENDING);
         Some(id)
     }
 
@@ -275,33 +286,37 @@ impl Contexts {
 
     /// The beacon's packet-RAM frame buffer, reserved until
     /// [`Self::release_beacon_buffer`]; `None` while its context is in use.
-    pub(crate) fn reserve_beacon_buffer(&self) -> Option<u32> {
+    pub(crate) fn reserve_beacon_buffer(&self) -> Option<BeaconLease> {
         let id = ContextId::internal(INTERNAL_CONTEXT_COUNT - 1)?;
-        if !self.beacon_reserved.get() && !id.get().is_free() {
+        if self.beacon_reserved.get() || !self.get(id).is_free() {
             return None;
         }
         self.beacon_reserved.set(true);
-        Some(internal_frame_address(id))
+        Some(BeaconLease {
+            buffer: internal_frame_address(id),
+        })
     }
 
-    pub(crate) fn release_beacon_buffer(&self) {
+    pub(crate) fn release_beacon_buffer(&self, _lease: BeaconLease) {
         self.beacon_reserved.set(false);
     }
 
     /// Takes a free internal context, pointed at its packet-RAM buffer.
     pub(crate) fn allocate_internal(&self) -> Option<ContextId> {
         let id = self.allocate(self.internal_ids())?;
-        id.get().frame.set(internal_frame_address(id));
+        self.get(id).frame.set(internal_frame_address(id));
         Some(id)
     }
 
     /// Returns a context to its pool.
     pub(crate) fn free(&self, id: ContextId) {
-        id.get().terminal_status.set(STATUS_FREE);
+        self.get(id).terminal_status.set(STATUS_FREE);
     }
 
     pub(crate) fn internal_in_use(&self) -> usize {
-        self.internal_ids().filter(|id| !id.get().is_free()).count()
+        self.internal_ids()
+            .filter(|&id| !self.get(id).is_free())
+            .count()
     }
 }
 

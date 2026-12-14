@@ -64,11 +64,11 @@ impl BoundedSingleTxRetry {
 /// category. Out-of-range selections are rejected without a write; this site
 /// is past the destructive MAC event read and must never halt or spin.
 #[cfg(target_arch = "arm")]
-pub(crate) fn grow_head_backoff_for_retry_event(id: ContextId) {
+pub(crate) fn grow_head_backoff_for_retry_event(contexts: &Contexts, id: ContextId) {
     if !id.is_host() {
         return;
     }
-    let context = id.get();
+    let context = contexts.get(id);
     let _ = crate::backoff::grow(
         crate::backoff::banks(),
         context.interface.get(),
@@ -116,7 +116,7 @@ pub(crate) fn rearm_single_frame(mac: &MacTx, live: LiveTxSlot, pending_mask: u3
     let Some(ring) = pipe.hardware_ring(pipe_index) else {
         terminal_probe_backend_fault(&mac.pipes, pipe_index);
     };
-    let context = live.context.get();
+    let context = mac.context(live.context);
 
     let flags = context.flags.get();
     if flags.rebuild_rate {
@@ -127,7 +127,7 @@ pub(crate) fn rearm_single_frame(mac: &MacTx, live: LiveTxSlot, pending_mask: u3
             flags.rebuild_rate = false;
             context.flags.set(flags);
         } else {
-            rebuild_rate_descriptor(&mac.pipes, live);
+            rebuild_rate_descriptor(mac, live);
         }
     }
 
@@ -170,13 +170,13 @@ pub(crate) fn rearm_single_frame(mac: &MacTx, live: LiveTxSlot, pending_mask: u3
 
 /// Rebuild the descriptor of a host frame whose retry changed its rate.
 #[cfg(target_arch = "arm")]
-pub(crate) fn rebuild_rate_descriptor(pipes: &Pipes, live: LiveTxSlot) {
-    let context = live.context.get();
+pub(crate) fn rebuild_rate_descriptor(mac: &MacTx, live: LiveTxSlot) {
+    let context = mac.context(live.context);
     if !live.context.is_host()
         || prepare_single_frame_pas_timing(context).is_err()
         || emit_descriptor(context, live.command() + 0x0c).is_err()
     {
-        terminal_probe_backend_fault(pipes, live.pipe);
+        terminal_probe_backend_fault(&mac.pipes, live.pipe);
     }
     let mut flags = context.flags.get();
     flags.rebuild_rate = false;
@@ -191,7 +191,7 @@ fn rearm_protected_pair(mac: &MacTx, live: LiveTxSlot, pending_mask: u32) -> boo
     let pipe = pipes.pipe(live.pipe);
     let data_slot = pipe.last.get();
     let prefix_slot = data_slot.wrapping_sub(1) & 3;
-    let context = live.context.get();
+    let context = mac.context(live.context);
     if pipe.slot(data_slot).frame.get() != Some(live.context) {
         terminal_probe_backend_fault(pipes, live.pipe);
     }
@@ -228,8 +228,7 @@ fn rearm_protected_pair(mac: &MacTx, live: LiveTxSlot, pending_mask: u32) -> boo
     context.flags.set(flags);
     execute_protected_retry(
         &mut Mmio,
-        pipes,
-        &mac.retry_random,
+        mac,
         live.pipe,
         live.context,
         pending_mask,
@@ -311,9 +310,10 @@ pub(crate) fn service_tx_retry(mac: &MacTx, backend: &mut SingleProbeMacBackend,
     let Some(live) = LiveTxSlot::new(pipes, pipe_index, current) else {
         terminal_probe_backend_fault(pipes, pipe_index);
     };
-    grow_head_backoff_for_retry_event(live.context);
+    grow_head_backoff_for_retry_event(&mac.contexts, live.context);
 
-    let protected = live.context.get().protection.get().is_some();
+    let live_context = mac.context(live.context);
+    let protected = live_context.protection.get().is_some();
     if slot.prefix.get() == Some(Protection::Rts) {
         crate::counters::bump(crate::counters::Counter::RtsFailures);
     }
@@ -321,14 +321,14 @@ pub(crate) fn service_tx_retry(mac: &MacTx, backend: &mut SingleProbeMacBackend,
         let index = pipe_slot_state_index(pipe_index, current).unwrap();
         let limit = backend
             .rate_policies
-            .get(live.context.get().retry_policy.get())
+            .get(live_context.retry_policy.get())
             .map_or(SINGLE_TX_MAX_RETRIES, |policy| policy.long_retries());
         let decision = backend.retry[index].decide_with_limit(limit);
         if decision == SingleTxRetryDecision::GiveUp {
             let _ = crate::backoff::reset(
                 crate::backoff::banks(),
-                live.context.get().interface.get(),
-                live.context.get().access_category.get(),
+                live_context.interface.get(),
+                live_context.access_category.get(),
             );
         }
         decision
@@ -340,7 +340,7 @@ pub(crate) fn service_tx_retry(mac: &MacTx, backend: &mut SingleProbeMacBackend,
         // then single-frame rate-policy fallback.
         SingleTxRetryDecision::GiveUp
     } else {
-        backend.decide_retry(pipes, pipe_index, current, live.context)
+        backend.decide_retry(mac, pipe_index, current, live.context)
     };
     if protected {
         if decision == SingleTxRetryDecision::Rearm && rearm_protected_pair(mac, live, owned_mask) {

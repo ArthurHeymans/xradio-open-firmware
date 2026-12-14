@@ -460,7 +460,10 @@ pub(crate) fn emit_descriptor(
 ///
 /// # Safety
 /// As [`emit_descriptor`].
-pub fn build_host_frame_descriptor(id: ContextId) -> Result<(), ProbeBuildError> {
+pub(crate) fn build_host_frame_descriptor(
+    contexts: &Contexts,
+    id: ContextId,
+) -> Result<(), ProbeBuildError> {
     let destination = host_descriptor_address(id).ok_or(ProbeBuildError::InvalidContextPointer)?;
-    emit_descriptor(id.get(), destination)
+    emit_descriptor(contexts.get(id), destination)
 }

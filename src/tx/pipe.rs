@@ -820,14 +820,15 @@ pub fn publish_host_class0_slot(
         return Err(ProbeBuildError::UnsupportedPublicationShape);
     }
     let pipes = &engine.mac.pipes;
-    if !single_frame_slot_matches(pipes.pipe(pipe).slot(slot), context) {
+    let contexts = &engine.mac.contexts;
+    if !single_frame_slot_matches(contexts, pipes.pipe(pipe).slot(slot), context) {
         return Err(ProbeBuildError::PipeSlotOwnershipMismatch);
     }
     if pipes.pipe(pipe).hardware_ring(pipe).is_none() {
         return Err(ProbeBuildError::PipeStateUnavailable);
     }
 
-    let protected = context.get().protection.get();
+    let protected = contexts.get(context).protection.get();
     if let Some(timing) = protected {
         let prefix = pipes.pipe(pipe).slot(slot.wrapping_sub(1) & 3);
         if batch != BatchPosition::Only
@@ -848,19 +849,11 @@ pub fn publish_host_class0_slot(
     if protected.is_some() {
         let prefix_index = usize::from(pipe * 4 + (slot.wrapping_sub(1) & 3));
         runtime.backend.retry[prefix_index].reset();
-        execute_protected_publication(
-            &mut Mmio,
-            pipes,
-            &engine.mac.retry_random,
-            pipe,
-            slot,
-            context,
-        );
+        execute_protected_publication(&mut Mmio, &engine.mac, pipe, slot, context);
     } else {
         execute_single_probe_publication(
             &mut Mmio,
-            pipes,
-            &engine.mac.retry_random,
+            &engine.mac,
             SingleProbePublicationInput {
                 pipe,
                 slot,
@@ -904,10 +897,14 @@ impl BatchPosition {
 
 /// A reserved slot must hold exactly the frame being published, with the
 /// frame's response class.
-pub(crate) fn single_frame_slot_matches(slot: &Slot, context: ContextId) -> bool {
+pub(crate) fn single_frame_slot_matches(
+    contexts: &Contexts,
+    slot: &Slot,
+    context: ContextId,
+) -> bool {
     slot.prefix.get().is_none()
         && slot.frame.get() == Some(context)
-        && slot.expected_status.get() == context.get().frame_kind.get()
+        && slot.expected_status.get() == contexts.get(context).frame_kind.get()
 }
 
 /// Final publication sequence for one frame. The caller must validate
@@ -915,8 +912,7 @@ pub(crate) fn single_frame_slot_matches(slot: &Slot, context: ContextId) -> bool
 /// `PIPE_IRQ_TRIGGER` is written, no recoverable error is permitted.
 pub(crate) fn execute_single_probe_publication<M: Hw>(
     mmio: &mut M,
-    pipes: &Pipes,
-    retry_random: &Cell<u32>,
+    mac: &MacTx,
     input: SingleProbePublicationInput,
 ) -> u8 {
     if input.pipe >= 4 || input.slot >= 4 {
@@ -924,6 +920,7 @@ pub(crate) fn execute_single_probe_publication<M: Hw>(
     }
     let pipe_index = input.pipe;
     let slot_index = input.slot;
+    let pipes = &mac.pipes;
     let pipe = pipes.pipe(pipe_index);
     let slot = pipe.slot(slot_index);
     let Some(ring) = pipe.hardware_ring(pipe_index) else {
@@ -933,7 +930,7 @@ pub(crate) fn execute_single_probe_publication<M: Hw>(
         usize::from(pipe_index),
         usize::from(slot_index),
     ) as u32);
-    let context = input.context.get();
+    let context = mac.context(input.context);
 
     // `current` tracks hardware progress through the batch, so only the first
     // staged frame sets it (vendor: once, before the publish loop). The
@@ -966,7 +963,7 @@ pub(crate) fn execute_single_probe_publication<M: Hw>(
     };
     build_frame_duration(
         mmio,
-        retry_random,
+        &mac.retry_random,
         descriptor.raw(),
         context,
         response != 0xff,

@@ -352,29 +352,35 @@ fn bounded_single_retry_counts_only_hardware_rearms() {
 #[test]
 fn single_probe_publication_preserves_vendor_trigger_and_go_order() {
     let mut mmio = MockHw::new();
-    let pipes = programmed_pipes();
+    let mac = MacTx::new();
+    let pipes = &mac.pipes;
+    for pipe in 0..4_u8 {
+        pipes.reset(
+            pipe,
+            0,
+            crate::platform::tx_ring_register(usize::from(pipe), 0) as u32,
+        );
+    }
     let hardware_ring = crate::platform::tx_ring_register(0, 0) as u32;
     let command = packet_ram::tx_command(0, 0) as u32;
-    // A host context no other test uses.
     let id = ContextId::host(29).unwrap();
-    let context = id.get();
+    let context = mac.context(id);
     context.payload_base.set(0x20);
     context.frame_kind.set(0xff);
     context.interface.set(0);
     context.access_category.set(0);
-    let retry_random = core::cell::Cell::new(1);
+    mac.retry_random.set(1);
     let low_mac = crate::mac::low_mac();
     let pas = low_mac.pas(0_usize);
     pas.contention_window[0].set(0);
     pas.packed_aifs.set(0x55);
     pas.txop_limit[1].set(64);
     low_mac.edca_slot_timing.set(0x44);
-    pipes.active_tx.set(2);
+    mac.pipes.active_tx.set(2);
 
     let result = execute_single_probe_publication(
         &mut mmio,
-        &pipes,
-        &retry_random,
+        &mac,
         SingleProbePublicationInput {
             pipe: 0,
             slot: 0,
@@ -439,8 +445,9 @@ fn staged_two_slot_batch_triggers_once_and_publishes_both_durations() {
 
 #[test]
 fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
+    let mac = MacTx::new();
     let id = ContextId::host(26).unwrap();
-    let context = id.get();
+    let context = mac.context(id);
     context.interface.set(0);
     context.access_category.set(0);
     context.payload_base.set(100);
@@ -454,7 +461,14 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
         (Protection::CtsToSelf, 0xff),
     ] {
         let mut mmio = MockHw::new();
-        let pipes = programmed_pipes();
+        for pipe in 0..4_u8 {
+            mac.pipes.reset(
+                pipe,
+                0,
+                crate::platform::tx_ring_register(usize::from(pipe), 0) as u32,
+            );
+        }
+        let pipes = &mac.pipes;
         let pipe = pipes.pipe(0);
         context.frame_kind.set(response);
         let data = SingleFramePasTiming {
@@ -470,8 +484,7 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
         pipe.slot(3).reserve(id, kind.expected_status());
         pipe.slot(3).prefix.set(Some(kind));
         pipe.slot(0).reserve(id, response);
-        let retry_random = core::cell::Cell::new(0x1234_5678);
-        execute_protected_publication(&mut mmio, &pipes, &retry_random, 0, 0, id);
+        execute_protected_publication(&mut mmio, &mac, 0, 0, id);
         assert_eq!((pipe.current.get(), pipe.last.get()), (3, 0));
         assert_eq!(pipes.active_tx.get(), 2);
         assert_eq!(pipe.slot(3).duration.get(), prefix.slot_duration());
@@ -494,7 +507,7 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
             mmio.get(packet_ram::tx_command(0, 3) as u32 + 4) & 0xff,
             if kind == Protection::Rts { 0x86 } else { 0 }
         );
-        assert_eq!(retire_command_slot(&pipes, 0, 3), None);
+        assert_eq!(retire_command_slot(pipes, 0, 3), None);
         assert_eq!(pipes.active_tx.get(), 1);
         assert_eq!(context.terminal_status.get(), STATUS_PENDING);
         // A data retry replays the borrowed prefix using the old FIFO entries.
@@ -502,7 +515,7 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
         let mut retry_mmio = MockHw::new();
         let cursor = 0x4000_ff0f;
         retry_mmio.set(ring.cursor_and_pending_mask(), cursor);
-        execute_protected_retry(&mut retry_mmio, &pipes, &retry_random, 0, id, 0x100, true);
+        execute_protected_retry(&mut retry_mmio, &mac, 0, id, 0x100, true);
         assert_eq!(retry_mmio.get(ring.cursor_and_pending_mask()), 0x5800_0006);
         assert_eq!(
             retry_mmio.get(PIPE_IRQ_PENDING),
@@ -522,17 +535,17 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
             // A failed RTS retries just that slot and leaves data accounting alone.
             let mut rts_mmio = MockHw::new();
             rts_mmio.set(ring.cursor_and_pending_mask(), 0x5800_000f);
-            execute_protected_retry(&mut rts_mmio, &pipes, &retry_random, 0, id, 0x100, true);
+            execute_protected_retry(&mut rts_mmio, &mac, 0, id, 0x100, true);
             assert_eq!(rts_mmio.get(ring.cursor_and_pending_mask()), 0x5800_0007);
             assert_eq!(rts_mmio.get(PIPE_IRQ_PENDING), 0_u32.wrapping_sub(0x101));
             assert_eq!(pipes.active_tx.get(), 2);
         }
-        assert_eq!(retire_command_slot(&pipes, 0, 3), None);
+        assert_eq!(retire_command_slot(pipes, 0, 3), None);
         pipe.current.set(0);
         if kind == Protection::CtsToSelf {
             let mut cck_mmio = MockHw::new();
             cck_mmio.set(ring.cursor_and_pending_mask(), cursor);
-            execute_protected_retry(&mut cck_mmio, &pipes, &retry_random, 0, id, 0x100, false);
+            execute_protected_retry(&mut cck_mmio, &mac, 0, id, 0x100, false);
             assert_eq!(cck_mmio.get(ring.cursor_and_pending_mask()), cursor & !1);
             assert_eq!(
                 cck_mmio.get(packet_ram::tx_command(0, 3) as u32 + 8),
@@ -541,10 +554,10 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
             assert_eq!(pipe.current.get(), 0);
             assert_eq!(pipes.active_tx.get(), 1);
         }
-        assert_eq!(retire_command_slot(&pipes, 0, 0), Some(id));
+        assert_eq!(retire_command_slot(pipes, 0, 0), Some(id));
         assert_eq!(pipes.active_tx.get(), 0);
-        assert_eq!(retire_command_slot(&pipes, 0, 3), None);
-        assert_eq!(retire_command_slot(&pipes, 0, 0), None);
+        assert_eq!(retire_command_slot(pipes, 0, 3), None);
+        assert_eq!(retire_command_slot(pipes, 0, 0), None);
         assert_eq!(pipes.active_tx.get(), 0);
     }
     context.protection.set(None);
@@ -552,7 +565,8 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
 
 #[test]
 fn aggregates_omit_cts_but_never_discard_requested_rts() {
-    let context = ContextId::host(25).unwrap().get();
+    let contexts = Contexts::new();
+    let context = contexts.get(ContextId::host(25).unwrap());
     let data = SingleFramePasTiming {
         payload_base: 100,
         payload_extended: 110,
@@ -749,6 +763,18 @@ fn pipe_service_plan_preserves_vendor_priority_and_acknowledgements() {
 }
 
 #[test]
+fn beacon_lease_is_exclusive_until_released() {
+    let engine = TxEngine::new();
+    let lease = engine.lease_beacon_buffer().expect("first lease");
+    assert!(engine.lease_beacon_buffer().is_none());
+    engine.release_beacon_buffer(lease);
+    let second = engine
+        .lease_beacon_buffer()
+        .expect("re-lease after release");
+    engine.release_beacon_buffer(second);
+}
+
+#[test]
 fn context_ids_split_host_and_internal_contexts() {
     let host = ContextId::host(HOST_CONTEXT_COUNT - 1).unwrap();
     assert!(host.is_host());
@@ -828,17 +854,18 @@ fn single_frame_pas_timing_distinguishes_probe_and_ack_classes() {
 
 #[test]
 fn single_frame_slot_accepts_both_ack_and_no_ack_frame_kinds() {
+    let contexts = Contexts::new();
     let slot = Slot::new();
     let id = ContextId::host(28).unwrap();
     let other = ContextId::host(27).unwrap();
-    id.get().frame_kind.set(0xff);
+    contexts.get(id).frame_kind.set(0xff);
     slot.reserve(id, 0xff);
-    assert!(single_frame_slot_matches(&slot, id));
-    assert!(!single_frame_slot_matches(&slot, other));
-    id.get().frame_kind.set(0x11);
-    assert!(!single_frame_slot_matches(&slot, id));
+    assert!(single_frame_slot_matches(&contexts, &slot, id));
+    assert!(!single_frame_slot_matches(&contexts, &slot, other));
+    contexts.get(id).frame_kind.set(0x11);
+    assert!(!single_frame_slot_matches(&contexts, &slot, id));
     slot.reserve(id, 0x11);
-    assert!(single_frame_slot_matches(&slot, id));
+    assert!(single_frame_slot_matches(&contexts, &slot, id));
 }
 
 #[test]

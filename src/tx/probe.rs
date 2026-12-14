@@ -53,8 +53,12 @@ impl PreparedProbePublication {
         backend: &mut SingleProbeMacBackend,
     ) -> Result<PublishedProbePublication, ProbeBuildError> {
         let pipes = &mac.pipes;
-        if !single_frame_slot_matches(pipes.pipe(self.pipe).slot(self.slot), self.context) {
-            let cancellation = self.cancel(pipes);
+        if !single_frame_slot_matches(
+            &mac.contexts,
+            pipes.pipe(self.pipe).slot(self.slot),
+            self.context,
+        ) {
+            let cancellation = self.cancel(mac);
             return Err(cancellation
                 .err()
                 .unwrap_or(ProbeBuildError::UnsupportedPublicationShape));
@@ -67,7 +71,7 @@ impl PreparedProbePublication {
         };
 
         if !backend.register_publication(BatchPosition::Only, self.context, self.pipe, self.slot) {
-            let cancellation = self.cancel(pipes);
+            let cancellation = self.cancel(mac);
             return Err(cancellation
                 .err()
                 .unwrap_or(ProbeBuildError::InvalidContextPointer));
@@ -76,21 +80,20 @@ impl PreparedProbePublication {
             start_phy_operation_1();
         }
         if pipes.pipe(self.pipe).hardware_ring(self.pipe).is_none() {
-            let cancellation = self.cancel(pipes);
+            let cancellation = self.cancel(mac);
             return Err(cancellation
                 .err()
                 .unwrap_or(ProbeBuildError::PipeStateUnavailable));
         }
         // Vendor queue accounting counts the context before hardware
         // ownership; the completion drain performs the matching decrement.
-        let contexts = contexts();
+        let contexts = &mac.contexts;
         contexts
             .active_pas
             .set(contexts.active_pas.get().wrapping_add(1));
         execute_single_probe_publication(
             &mut Mmio,
-            pipes,
-            &mac.retry_random,
+            mac,
             SingleProbePublicationInput {
                 pipe: self.pipe,
                 slot: self.slot,
@@ -102,13 +105,13 @@ impl PreparedProbePublication {
     }
 
     /// Cancels a reservation that has not been transferred to hardware.
-    pub(crate) fn cancel(self, pipes: &Pipes) -> Result<(), ProbeBuildError> {
-        let slot = pipes.pipe(self.pipe).slot(self.slot);
+    pub(crate) fn cancel(self, mac: &MacTx) -> Result<(), ProbeBuildError> {
+        let slot = mac.pipes.pipe(self.pipe).slot(self.slot);
         if slot.frame.get() != Some(self.context) {
             return Err(ProbeBuildError::PipeSlotOwnershipMismatch);
         }
         slot.restore(self.original_slot);
-        contexts().free(self.context);
+        mac.contexts.free(self.context);
         Ok(())
     }
 }
@@ -119,18 +122,18 @@ impl PreparedProbePublication {
 ///
 /// # Safety
 /// The frame buffers and VIF/PAS tables must be initialized.
-pub fn prepare_probe_context(
+pub(crate) fn prepare_probe_context(
+    contexts: &Contexts,
     probe: &PreparedProbe,
     if_id: u8,
 ) -> Result<ContextId, ProbeBuildError> {
     if probe.length > TX_BUFFER_SIZE - 0x40 || probe.length > usize::from(u16::MAX) {
         return Err(ProbeBuildError::FrameTooLarge);
     }
-    let contexts = contexts();
     let id = contexts
         .allocate_internal()
         .ok_or(ProbeBuildError::ContextPoolEmpty)?;
-    let context = id.get();
+    let context = contexts.get(id);
     let frame = TxFrameAddress::new(context.frame.get());
     copy_to_packet_ram(frame.raw(), probe.bytes());
     let if_id = if_id.min(2);
@@ -207,7 +210,7 @@ pub(crate) fn prepare_probe_publication(
     if_id: u8,
 ) -> Result<PreparedProbePublication, ProbeBuildError> {
     let probe = prepare_probe_into(scratch, template, ssid, channel)?;
-    let context = prepare_probe_context(probe, if_id)?;
+    let context = prepare_probe_context(&mac.contexts, probe, if_id)?;
     prepare_context_publication(mac, context)
 }
 
@@ -216,15 +219,15 @@ pub(crate) fn prepare_context_publication(
     mac: &MacTx,
     id: ContextId,
 ) -> Result<PreparedProbePublication, ProbeBuildError> {
-    let context = id.get();
+    let context = mac.context(id);
     let Some(&pipe) = ACCESS_CATEGORY_TO_QUEUE.get(usize::from(context.access_category.get()))
     else {
-        contexts().free(id);
+        mac.contexts.free(id);
         return Err(ProbeBuildError::PipeStateUnavailable);
     };
     let record = mac.pipes.pipe(pipe);
     if record.hardware_ring(pipe).is_none() {
-        contexts().free(id);
+        mac.contexts.free(id);
         return Err(ProbeBuildError::PipeStateUnavailable);
     }
     let slot = record.producer.get() & 3;
@@ -241,7 +244,7 @@ pub(crate) fn prepare_context_publication(
     write_u32(command.word_unchecked(2) as usize, 0xdc00_0000);
     if let Err(error) = emit_descriptor(context, command.word_unchecked(3)) {
         record.slot(slot).restore(original_slot);
-        contexts().free(id);
+        mac.contexts.free(id);
         return Err(error);
     }
     Ok(PreparedProbePublication {
@@ -255,8 +258,12 @@ pub(crate) fn prepare_context_publication(
 
 /// Copies a host frame over a freshly prepared internal context.
 #[cfg(target_arch = "arm")]
-fn load_host_frame(id: ContextId, frame: &[u8]) -> Result<(), ProbeBuildError> {
-    let address = id.get().frame.get();
+fn load_host_frame(
+    contexts: &Contexts,
+    id: ContextId,
+    frame: &[u8],
+) -> Result<(), ProbeBuildError> {
+    let address = contexts.get(id).frame.get();
     copy_to_packet_ram(address, frame);
     Ok(())
 }
@@ -266,23 +273,24 @@ fn load_host_frame(id: ContextId, frame: &[u8]) -> Result<(), ProbeBuildError> {
 /// left for the MAC.
 #[cfg(target_arch = "arm")]
 fn load_protected_host_frame(
+    contexts: &Contexts,
     id: ContextId,
     frame: &[u8],
     crypto: &mut crate::crypto::Crypto,
     if_id: u8,
 ) -> Result<(), ProbeBuildError> {
-    load_host_frame(id, frame)?;
+    load_host_frame(contexts, id, frame)?;
     let frame_control = u16::from_le_bytes([frame[0], frame[1]]);
     if frame_control & 0x400c != 0x4008 {
         return Ok(());
     }
-    let context = id.get();
+    let context = contexts.get(id);
     // SAFETY: the context was just taken for this frame and owns its
     // packet-RAM buffer; nothing else touches it until it is published.
     let loaded =
         unsafe { core::slice::from_raw_parts_mut(context.frame.get() as *mut u8, frame.len()) };
     if crypto.encrypt_now(loaded, if_id).is_err() {
-        contexts().free(id);
+        contexts.free(id);
         return Err(ProbeBuildError::CryptoFailure);
     }
     context.terminal_status.set(0x0010);
@@ -351,13 +359,13 @@ pub(crate) fn prepare_legacy_control_publication(
     scratch.length = request.frame.len();
     scratch.rate = request.max_tx_rate;
 
-    let id = prepare_probe_context(scratch, if_id)?;
+    let id = prepare_probe_context(&mac.contexts, scratch, if_id)?;
     // EAPOL after the keys are in (rekeying) is protected like any data.
-    load_protected_host_frame(id, request.frame, crypto, if_id)?;
-    let context = id.get();
+    load_protected_host_frame(&mac.contexts, id, request.frame, crypto, if_id)?;
+    let context = mac.context(id);
     apply_host_request(context, request, TxFlags::default());
     if let Err(error) = prepare_single_frame_pas_timing(context) {
-        contexts().free(id);
+        mac.contexts.free(id);
         return Err(error);
     }
     prepare_context_publication(mac, id)
@@ -389,12 +397,12 @@ pub(crate) fn prepare_host_management_publication(
     scratch.length = request.frame.len();
     scratch.rate = request.max_tx_rate;
 
-    let id = prepare_probe_context(scratch, if_id)?;
+    let id = prepare_probe_context(&mac.contexts, scratch, if_id)?;
     // Probe preparation patches the source address; host frames already carry
     // their final addresses and are restored byte for byte.
     let prepared_frame = &scratch.bytes[..scratch.length];
-    load_protected_host_frame(id, prepared_frame, crypto, if_id)?;
-    let context = id.get();
+    load_protected_host_frame(&mac.contexts, id, prepared_frame, crypto, if_id)?;
+    let context = mac.context(id);
     let mut tx_flags = TxFlags::default();
     if control {
         // A BlockAckReq is answered with a compressed BlockAck after SIFS
@@ -406,7 +414,7 @@ pub(crate) fn prepare_host_management_publication(
     // Recompute the airtime after replacing the probe template's rate, flags
     // and header with the host-supplied frame.
     if let Err(error) = prepare_single_frame_pas_timing(context) {
-        contexts().free(id);
+        mac.contexts.free(id);
         return Err(error);
     }
     prepare_context_publication(mac, id)
@@ -785,8 +793,8 @@ pub fn probe_runtime_quiescent(engine: &TxEngine) -> bool {
     let runtime = &engine.probe;
     runtime.published.is_none()
         && runtime.host_published.is_none()
-        && contexts().internal_in_use() == 0
-        && contexts().active_pas.get() == 0
+        && engine.mac.contexts.internal_in_use() == 0
+        && engine.mac.contexts.active_pas.get() == 0
         && engine.mac.completions.is_empty()
         && engine.mac.pipes.active_tx.get() == 0
 }

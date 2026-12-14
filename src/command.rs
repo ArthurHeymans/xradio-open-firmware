@@ -395,7 +395,7 @@ fn dispatch_single_request(
                         0
                     }
                     Ok(_) => {
-                        ap.stop();
+                        ap.stop(events);
                         power_save.reset();
                         host_tx_driver.reset(events, crypto);
                         beacons.reset();
@@ -459,7 +459,7 @@ fn dispatch_single_request(
                         &join_request,
                     )
                     .and_then(|station_id| {
-                        ap.stop();
+                        ap.stop(events);
                         join::activate_sta(
                             events,
                             crypto,
@@ -582,7 +582,7 @@ fn dispatch_single_request(
             Request::BeaconTransmit(enable) => {
                 let status = enable
                     .ok()
-                    .and_then(|enable| ap.set_beaconing(enable).ok())
+                    .and_then(|enable| ap.set_beaconing(events, enable).ok())
                     .map_or(STATUS_FAILURE, |()| 0);
                 status_response(status, output)
             }

@@ -112,10 +112,11 @@ fn protection_rate(fallback: u8, non_erp: bool) -> u8 {
 
 #[cfg(target_arch = "arm")]
 pub(crate) fn apply_protection_policy(
+    contexts: &Contexts,
     id: ContextId,
     policy: ProtectionPolicy,
 ) -> Result<(), ProbeBuildError> {
-    let context = id.get();
+    let context = contexts.get(id);
     let protection = policy.select(
         context.frame_control.get(),
         context.frame_length.get(),
@@ -262,8 +263,7 @@ pub(crate) fn emit_protection_descriptor(
 /// Both slots are staged before one trigger/GO, including when the ring wraps.
 pub(crate) fn execute_protected_publication<M: Hw>(
     mmio: &mut M,
-    pipes: &Pipes,
-    retry_random: &core::cell::Cell<u32>,
+    mac: &MacTx,
     pipe: u8,
     data_slot: u8,
     context: ContextId,
@@ -275,8 +275,7 @@ pub(crate) fn execute_protected_publication<M: Hw>(
     ] {
         execute_single_probe_publication(
             mmio,
-            pipes,
-            retry_random,
+            mac,
             SingleProbePublicationInput {
                 pipe,
                 slot,
@@ -285,7 +284,7 @@ pub(crate) fn execute_protected_publication<M: Hw>(
             },
         );
     }
-    if !finalize_staged_pipe(mmio, pipes, pipe, prefix_slot, data_slot) {
+    if !finalize_staged_pipe(mmio, &mac.pipes, pipe, prefix_slot, data_slot) {
         crate::halt_always!();
     }
 }
@@ -306,13 +305,13 @@ pub(crate) fn protected_retry_cursor(cursor: u32, current: u8, prefix: u8) -> u3
 /// An RTS retry clears one pending bit; a data retry can rewind its prefix.
 pub(crate) fn execute_protected_retry<M: Hw>(
     mmio: &mut M,
-    pipes: &Pipes,
-    retry_random: &core::cell::Cell<u32>,
+    mac: &MacTx,
     pipe_index: u8,
     id: ContextId,
     pending_mask: u32,
     replay_prefix: bool,
 ) {
+    let pipes = &mac.pipes;
     let pipe = pipes.pipe(pipe_index);
     let Some(ring) = pipe.hardware_ring(pipe_index) else {
         crate::halt_always!()
@@ -320,7 +319,7 @@ pub(crate) fn execute_protected_retry<M: Hw>(
     let current = pipe.current.get();
     let data_slot = pipe.last.get();
     let prefix_slot = data_slot.wrapping_sub(1) & 3;
-    let context = id.get();
+    let context = mac.context(id);
     let Some(timing) = context.protection.get() else {
         crate::halt_always!()
     };
@@ -337,7 +336,7 @@ pub(crate) fn execute_protected_retry<M: Hw>(
         packet_ram::tx_command(usize::from(pipe_index), usize::from(prefix_slot)) as u32;
     build_frame_duration(
         mmio,
-        retry_random,
+        &mac.retry_random,
         prefix_command,
         context,
         timing.kind == Protection::Rts,
@@ -355,7 +354,7 @@ pub(crate) fn execute_protected_retry<M: Hw>(
             packet_ram::tx_command(usize::from(pipe_index), usize::from(data_slot)) as u32;
         build_single_frame_duration(
             mmio,
-            retry_random,
+            &mac.retry_random,
             command,
             context,
             context.frame_kind.get() != 0xff,

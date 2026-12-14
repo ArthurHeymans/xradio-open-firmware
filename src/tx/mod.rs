@@ -103,6 +103,7 @@ pub(crate) struct MacTx {
     #[cfg(target_arch = "arm")]
     pub(crate) pas: PasRing,
     pub(crate) pipes: Pipes,
+    pub(crate) contexts: Contexts,
 }
 
 impl MacTx {
@@ -122,7 +123,12 @@ impl MacTx {
             #[cfg(target_arch = "arm")]
             pas: PasRing::new(),
             pipes: Pipes::new(),
+            contexts: Contexts::new(),
         }
+    }
+
+    pub(crate) fn context(&self, id: ContextId) -> &TxContext {
+        self.contexts.get(id)
     }
 }
 
@@ -173,6 +179,16 @@ impl TxEngine {
     /// The four MAC TX pipes, for hardware startup initialization.
     pub(crate) fn pipes(&self) -> &Pipes {
         &self.mac.pipes
+    }
+
+    /// Lease the last internal context's packet-RAM buffer for AP beaconing.
+    pub fn lease_beacon_buffer(&self) -> Option<BeaconLease> {
+        self.mac.contexts.reserve_beacon_buffer()
+    }
+
+    /// Return a previously leased AP beacon buffer to the internal pool.
+    pub fn release_beacon_buffer(&self, lease: BeaconLease) {
+        self.mac.contexts.release_beacon_buffer(lease);
     }
 
     pub const fn new() -> Self {
