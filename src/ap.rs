@@ -8,18 +8,12 @@
 //! The MAC reports the TBTT with event bit 26 (`tx::event`), after which the
 //! next one is armed.
 
-use crate::global::Global;
-use core::cell::Cell;
-
 /// How long before its TBTT a beacon is armed (vendor
 /// `beacon_schedule_next`).
 const PREPARE_US: u64 = 4_000;
 
 /// Give up on the TBTT event this long after the TBTT.
 const EVENT_TIMEOUT_US: u64 = 10_000;
-
-/// TBTT events (MAC event bit 26) seen, counted by the event path.
-pub(crate) static TBTT_EVENTS: Global<Cell<u32>> = Global::new(Cell::new(0));
 
 /// The access point the host started.
 pub struct AccessPoint {
@@ -116,14 +110,18 @@ impl AccessPoint {
 
     /// Once per pass: arm the next beacon when its TBTT is near.
     #[cfg(target_arch = "arm")]
-    pub fn service(&mut self, configuration: &mut crate::configuration::Configuration) {
+    pub fn service(
+        &mut self,
+        configuration: &mut crate::configuration::Configuration,
+        tbtt_events: u32,
+    ) {
         let Some(bss) = self.bss.as_mut() else {
             return;
         };
         let Some(buffer) = bss.beacon_buffer else {
             return;
         };
-        let Some(tbtt) = bss.prepare_at(crate::mac::tsf(), TBTT_EVENTS.get()) else {
+        let Some(tbtt) = bss.prepare_at(crate::mac::tsf(), tbtt_events) else {
             return;
         };
         if let Some((true, multicast)) = configuration
@@ -132,7 +130,7 @@ impl AccessPoint {
             })
         {
             crate::mac::arm_beacon(tbtt);
-            bss.armed = Some((tbtt, TBTT_EVENTS.get(), multicast));
+            bss.armed = Some((tbtt, tbtt_events, multicast));
         }
     }
 

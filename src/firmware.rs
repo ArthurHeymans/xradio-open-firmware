@@ -229,7 +229,8 @@ impl Firmware {
         if !vif::is_dozing() {
             self.service_command(self.now);
         }
-        self.ap.service(self.configuration);
+        self.ap
+            .service(self.configuration, self.tx_engine.tbtt_events());
         // Start encrypting what the command lane admitted.
         self.host_tx_driver.seal(self.crypto, &self.tx_engine.ba);
         self.doze_receiver_if_idle();
@@ -394,7 +395,7 @@ impl ManagementPermit<'_> {
             let ssn = firmware.host_tx_driver.window_start(
                 link,
                 tid,
-                tx::next_sequence(if_id, link, tid),
+                tx::next_sequence(firmware.tx_engine, if_id, link, tid),
             );
             // A response names its requester; a request goes to the link's peer.
             let recipient = vif::link_peer(if_id, link);

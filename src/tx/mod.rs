@@ -91,6 +91,11 @@ pub(crate) struct MacTx {
     /// Duration word whose sequence number advances on the next TX end.
     #[cfg(target_arch = "arm")]
     pub(crate) pending_sequence: core::cell::Cell<Option<u8>>,
+    pub(crate) retry_random: core::cell::Cell<u32>,
+    #[cfg(target_arch = "arm")]
+    pub(crate) sequences: SequenceCounters,
+    #[cfg(target_arch = "arm")]
+    pub(crate) tbtt_events: core::cell::Cell<u32>,
 }
 
 impl MacTx {
@@ -98,6 +103,11 @@ impl MacTx {
         Self {
             #[cfg(target_arch = "arm")]
             pending_sequence: core::cell::Cell::new(None),
+            retry_random: core::cell::Cell::new(0x1234_5678),
+            #[cfg(target_arch = "arm")]
+            sequences: SequenceCounters::new(),
+            #[cfg(target_arch = "arm")]
+            tbtt_events: core::cell::Cell::new(0),
         }
     }
 }
@@ -138,6 +148,12 @@ impl TxEngine {
     #[cfg(target_arch = "arm")]
     pub fn rate_policies(&mut self) -> &mut crate::rate_policy::RatePolicies {
         &mut self.probe.backend.rate_policies
+    }
+
+    /// Count of MAC TBTT events observed by the event loop.
+    #[cfg(target_arch = "arm")]
+    pub fn tbtt_events(&self) -> u32 {
+        self.mac.tbtt_events.get()
     }
 
     pub const fn new() -> Self {

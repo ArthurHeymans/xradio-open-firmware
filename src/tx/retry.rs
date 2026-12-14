@@ -109,7 +109,7 @@ pub(crate) const fn success_marker_resets_backoff(
 /// # Safety
 /// The slot must be the live, retry-owned current slot of `live.pipe`.
 #[cfg(target_arch = "arm")]
-pub(crate) fn rearm_single_frame(live: LiveTxSlot, pending_mask: u32) {
+pub(crate) fn rearm_single_frame(mac: &MacTx, live: LiveTxSlot, pending_mask: u32) {
     let mmio = &mut Mmio;
     let pipe_index = live.pipe;
     let pipe = pipes().pipe(pipe_index);
@@ -133,7 +133,7 @@ pub(crate) fn rearm_single_frame(live: LiveTxSlot, pending_mask: u32) {
 
     let descriptor = TxDescriptorAddress::new(live.command());
     let status = pipe.slot(live.slot).expected_status.get();
-    build_single_frame_duration(mmio, descriptor.raw(), context, true);
+    build_single_frame_duration(mmio, &mac.retry_random, descriptor.raw(), context, true);
     let descriptor_flags = mmio.read(descriptor.flags()) | u32::from(status).wrapping_add(0x80);
     mmio.write(descriptor.flags(), descriptor_flags);
     crate::cpu::drain_write_buffer();
@@ -186,7 +186,7 @@ pub(crate) fn rebuild_rate_descriptor(live: LiveTxSlot) {
 /// Rebuild the failed exchange's commands without publishing new FIFO entries.
 /// Prefix failures do not mark the data as retransmitted or consume its rate tries.
 #[cfg(target_arch = "arm")]
-fn rearm_protected_pair(live: LiveTxSlot, pending_mask: u32) -> bool {
+fn rearm_protected_pair(mac: &MacTx, live: LiveTxSlot, pending_mask: u32) -> bool {
     let pipes = pipes();
     let pipe = pipes.pipe(live.pipe);
     let data_slot = pipe.last.get();
@@ -229,6 +229,7 @@ fn rearm_protected_pair(live: LiveTxSlot, pending_mask: u32) -> bool {
     execute_protected_retry(
         &mut Mmio,
         pipes,
+        &mac.retry_random,
         live.pipe,
         live.context,
         pending_mask,
@@ -269,7 +270,7 @@ fn give_up_protected_pair(live: LiveTxSlot, pending_mask: u32) {
 /// # Safety
 /// Pipe, slot, command, and frame-node ownership must match the saved word.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_tx_retry(backend: &mut SingleProbeMacBackend, owned_mask: u32) {
+pub(crate) fn service_tx_retry(mac: &MacTx, backend: &mut SingleProbeMacBackend, owned_mask: u32) {
     let mmio = &mut Mmio;
     let pipes = pipes();
     let pipe_index = pipes.latched.get() & 3;
@@ -342,14 +343,14 @@ pub(crate) fn service_tx_retry(backend: &mut SingleProbeMacBackend, owned_mask: 
         backend.decide_retry(pipe_index, current, live.context)
     };
     if protected {
-        if decision == SingleTxRetryDecision::Rearm && rearm_protected_pair(live, owned_mask) {
+        if decision == SingleTxRetryDecision::Rearm && rearm_protected_pair(mac, live, owned_mask) {
             return;
         }
         give_up_protected_pair(live, owned_mask);
         return;
     }
     match decision {
-        SingleTxRetryDecision::Rearm => rearm_single_frame(live, owned_mask),
+        SingleTxRetryDecision::Rearm => rearm_single_frame(mac, live, owned_mask),
         SingleTxRetryDecision::GiveUp => {
             // The trigger precedes completion and the command completion word
             // follows `txp_fn_2441`.

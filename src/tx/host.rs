@@ -6,6 +6,7 @@
 //! link), PAS-queued (FIFO in the PAS ring, counted as active), reserved on a
 //! pipe slot and finally scheduled on the MAC.
 
+#[cfg(target_arch = "arm")]
 use crate::global::Global;
 use core::cell::Cell;
 
@@ -283,8 +284,6 @@ pub fn classify_header(
 /// Next 802.11 sequence control word per internal link and TID.
 pub(crate) struct SequenceCounters([[core::cell::Cell<u16>; 16]; 10]);
 
-static SEQUENCE_COUNTERS: Global<SequenceCounters> = Global::new(SequenceCounters::new());
-
 impl SequenceCounters {
     pub(crate) const fn new() -> Self {
         Self([const { [const { core::cell::Cell::new(0) }; 16] }; 10])
@@ -328,18 +327,27 @@ fn sequence_row(interface: u8, link: u8) -> u16 {
 /// Sequence number the next QoS data frame of `tid` to the peer on `link`
 /// gets.
 #[cfg(target_arch = "arm")]
-pub fn next_sequence(interface: u8, link: u8, tid: u8) -> u16 {
-    SEQUENCE_COUNTERS.peek(sequence_row(interface, link), tid) >> 4
+pub fn next_sequence(engine: &super::TxEngine, interface: u8, link: u8, tid: u8) -> u16 {
+    engine
+        .mac
+        .sequences
+        .peek(sequence_row(interface, link), tid)
+        >> 4
 }
 
 /// Assign the per-peer/TID sequence number to a QoS data frame: a receiver
 /// keeps its BlockAck window per transmitter, so frames to another station
 /// must not leave holes.
 #[cfg(target_arch = "arm")]
-fn assign_sequence_number(id: ContextId, frame_address: u32, tid: u8) {
+fn assign_sequence_number(
+    sequences: &SequenceCounters,
+    id: ContextId,
+    frame_address: u32,
+    tid: u8,
+) {
     let context = id.get();
     let row = sequence_row(context.interface.get(), context.host_link.get());
-    let sequence = SEQUENCE_COUNTERS.next(row, tid);
+    let sequence = sequences.next(row, tid);
     write_u16(frame_address.wrapping_add(0x16) as usize, sequence);
 }
 
@@ -371,7 +379,10 @@ pub(crate) fn block_ack_stream(id: ContextId) -> Option<(usize, u16)> {
 /// sequence number in the retained HIF frame. Returns the TID of a QoS data
 /// frame. Encryption follows ([`start_encryption`]), in admission order.
 #[cfg(target_arch = "arm")]
-pub fn classify(retained: &mut RetainedHostTx) -> Result<Option<u8>, HostPrepareError> {
+pub fn classify(
+    engine: &super::TxEngine,
+    retained: &mut RetainedHostTx,
+) -> Result<Option<u8>, HostPrepareError> {
     if retained.phase != HostTxPhase::Submitted {
         return Err(HostPrepareError::WrongPhase);
     }
@@ -406,7 +417,12 @@ pub fn classify(retained: &mut RetainedHostTx) -> Result<Option<u8>, HostPrepare
         classify_header(frame, context.flags.get()).map_err(HostPrepareError::Header)?;
 
     if classification.assign_sequence {
-        assign_sequence_number(retained.context, frame_address, classification.tid);
+        assign_sequence_number(
+            &engine.mac.sequences,
+            retained.context,
+            frame_address,
+            classification.tid,
+        );
     }
     let block_ack = block_ack_link(retained.context).zip(qos_sequence(retained.context));
     context

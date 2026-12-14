@@ -263,6 +263,7 @@ pub(crate) fn emit_protection_descriptor(
 pub(crate) fn execute_protected_publication<M: Hw>(
     mmio: &mut M,
     pipes: &Pipes,
+    retry_random: &core::cell::Cell<u32>,
     pipe: u8,
     data_slot: u8,
     context: ContextId,
@@ -275,6 +276,7 @@ pub(crate) fn execute_protected_publication<M: Hw>(
         execute_single_probe_publication(
             mmio,
             pipes,
+            retry_random,
             SingleProbePublicationInput {
                 pipe,
                 slot,
@@ -305,6 +307,7 @@ pub(crate) fn protected_retry_cursor(cursor: u32, current: u8, prefix: u8) -> u3
 pub(crate) fn execute_protected_retry<M: Hw>(
     mmio: &mut M,
     pipes: &Pipes,
+    retry_random: &core::cell::Cell<u32>,
     pipe_index: u8,
     id: ContextId,
     pending_mask: u32,
@@ -334,6 +337,7 @@ pub(crate) fn execute_protected_retry<M: Hw>(
         packet_ram::tx_command(usize::from(pipe_index), usize::from(prefix_slot)) as u32;
     build_frame_duration(
         mmio,
+        retry_random,
         prefix_command,
         context,
         timing.kind == Protection::Rts,
@@ -349,7 +353,13 @@ pub(crate) fn execute_protected_retry<M: Hw>(
     if current == data_slot {
         let command =
             packet_ram::tx_command(usize::from(pipe_index), usize::from(data_slot)) as u32;
-        build_single_frame_duration(mmio, command, context, context.frame_kind.get() != 0xff);
+        build_single_frame_duration(
+            mmio,
+            retry_random,
+            command,
+            context,
+            context.frame_kind.get() != 0xff,
+        );
         if context.frame_kind.get() != 0xff {
             let flags = mmio.read(command + 4) | (u32::from(context.frame_kind.get()) + 0x80);
             mmio.write(command + 4, flags);

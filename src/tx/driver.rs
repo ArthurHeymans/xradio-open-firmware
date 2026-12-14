@@ -172,7 +172,7 @@ impl HostTxDriver {
             transport.release_request(release);
             return false;
         }
-        match tx::classify(&mut retained) {
+        match tx::classify(engine, &mut retained) {
             Ok(Some(tid)) => {
                 if let Some(link) = tx::block_ack_link(retained.context()) {
                     engine

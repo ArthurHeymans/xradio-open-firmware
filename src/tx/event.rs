@@ -315,6 +315,7 @@ pub(crate) fn service_txp_pipe_tx_status(status: u8) {
 /// Bit-24 TX status for one popped event.
 #[cfg(target_arch = "arm")]
 pub(crate) fn service_tx_status(
+    mac: &MacTx,
     backend: &mut SingleProbeMacBackend,
     event: MacEvent,
     status: u8,
@@ -324,7 +325,7 @@ pub(crate) fn service_tx_status(
         let pipe = pipes().latched.get() & 3;
         let pending_mask = saved_scheduler_word.raw() & (0x100_u32 << pipe);
         if pending_mask != 0 && matches!(status, 4 | 0x19) {
-            service_tx_retry(backend, pending_mask);
+            service_tx_retry(mac, backend, pending_mask);
             return;
         }
 
@@ -344,7 +345,7 @@ pub(crate) fn service_tx_status(
         let mismatch = backend.mismatch[usize::from(pipe)].wrapping_add(1);
         backend.mismatch[usize::from(pipe)] = mismatch;
         if mismatch > 2 {
-            service_tx_retry(backend, pending_mask);
+            service_tx_retry(mac, backend, pending_mask);
         }
     }
 }
@@ -395,7 +396,7 @@ pub(crate) fn service_mac_event(mac: &MacTx, backend: &mut SingleProbeMacBackend
     {
         trace_mac_event(event.raw);
         if event.beacon_marker {
-            crate::ap::TBTT_EVENTS.set(crate::ap::TBTT_EVENTS.get().wrapping_add(1));
+            mac.tbtt_events.set(mac.tbtt_events.get().wrapping_add(1));
         }
         if event.pipe_marker {
             service_pipe_phase(mac, backend, event);
@@ -409,11 +410,11 @@ pub(crate) fn service_mac_event(mac: &MacTx, backend: &mut SingleProbeMacBackend
         };
         if event.pipe_service_marker && saved.raw() & 0x0000_f0ff != 0 {
             execute_mac_pipe_service(&mut Mmio, pipes(), saved, |descriptor, frame| {
-                backend.program_random_backoff(descriptor, frame)
+                backend.program_random_backoff(&mac.retry_random, descriptor, frame)
             });
         }
         if let Some(status) = event.completion_status() {
-            service_tx_status(backend, event, status, saved);
+            service_tx_status(mac, backend, event, status, saved);
         }
         if event.sideband_marker {
             // Sideband capture (`0x9ff8`). Nothing consumes the value; the read

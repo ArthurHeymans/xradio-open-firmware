@@ -855,11 +855,19 @@ pub fn publish_host_class0_slot(
     if protected.is_some() {
         let prefix_index = usize::from(pipe * 4 + (slot.wrapping_sub(1) & 3));
         runtime.backend.retry[prefix_index].reset();
-        execute_protected_publication(&mut Mmio, pipes, pipe, slot, context);
+        execute_protected_publication(
+            &mut Mmio,
+            pipes,
+            &engine.mac.retry_random,
+            pipe,
+            slot,
+            context,
+        );
     } else {
         execute_single_probe_publication(
             &mut Mmio,
             pipes,
+            &engine.mac.retry_random,
             SingleProbePublicationInput {
                 pipe,
                 slot,
@@ -915,6 +923,7 @@ pub(crate) fn single_frame_slot_matches(slot: &Slot, context: ContextId) -> bool
 pub(crate) fn execute_single_probe_publication<M: Hw>(
     mmio: &mut M,
     pipes: &Pipes,
+    retry_random: &Cell<u32>,
     input: SingleProbePublicationInput,
 ) -> u8 {
     if input.pipe >= 4 || input.slot >= 4 {
@@ -962,7 +971,14 @@ pub(crate) fn execute_single_probe_publication<M: Hw>(
         slot.duration.set(single_frame_slot_duration(timing));
         (timing.frame_kind, context.tx_rate.get())
     };
-    build_frame_duration(mmio, descriptor.raw(), context, response != 0xff, rate);
+    build_frame_duration(
+        mmio,
+        retry_random,
+        descriptor.raw(),
+        context,
+        response != 0xff,
+        rate,
+    );
     if response != 0xff {
         let flags = mmio.read(descriptor.flags()) | u32::from(response).wrapping_add(0x80);
         mmio.write(descriptor.flags(), flags);

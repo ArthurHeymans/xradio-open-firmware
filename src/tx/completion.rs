@@ -193,13 +193,18 @@ impl SingleProbeMacBackend {
     }
 
     /// Redraw the backoff of the descriptor at `descriptor` for its frame.
-    pub(crate) fn program_random_backoff(&mut self, descriptor: u32, context: Option<ContextId>) {
+    pub(crate) fn program_random_backoff(
+        &mut self,
+        retry_random: &Cell<u32>,
+        descriptor: u32,
+        context: Option<ContextId>,
+    ) {
         let Some(context) = context.map(ContextId::get) else {
             return;
         };
         let mut mmio = Mmio;
         let mask = contention_window(context);
-        let random = (next_retry_random24() as u16) & mask;
+        let random = (next_retry_random24(retry_random) as u16) & mask;
         let current = mmio.read(descriptor + 4);
         mmio.write(
             descriptor + 4,

@@ -1,10 +1,6 @@
-use crate::global::Global;
 use core::cell::Cell;
 
 use super::*;
-
-/// State of the backoff random generator.
-pub(crate) static RETRY_RANDOM_STATE: Global<Cell<u32>> = Global::new(Cell::new(0x1234_5678));
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PhyRateWords {
@@ -229,11 +225,11 @@ impl TxDescriptorAddress {
     }
 }
 
-pub(crate) fn next_retry_random24() -> u32 {
-    let state = RETRY_RANDOM_STATE.get();
+pub(crate) fn next_retry_random24(retry_random: &Cell<u32>) -> u32 {
+    let state = retry_random.get();
     let mixed = (state >> 4) ^ state;
     let next = (state << 27) | (mixed & 0x07ff_ffff);
-    RETRY_RANDOM_STATE.set(next);
+    retry_random.set(next);
     next & 0x00ff_ffff
 }
 
@@ -248,12 +244,14 @@ pub(crate) fn contention_window(context: &TxContext) -> u16 {
 
 pub(crate) fn build_single_frame_duration<M: Hw>(
     mmio: &mut M,
+    retry_random: &Cell<u32>,
     descriptor: u32,
     context: &TxContext,
     expects_ack: bool,
 ) {
     build_frame_duration(
         mmio,
+        retry_random,
         descriptor,
         context,
         expects_ack,
@@ -263,6 +261,7 @@ pub(crate) fn build_single_frame_duration<M: Hw>(
 
 pub(crate) fn build_frame_duration<M: Hw>(
     mmio: &mut M,
+    retry_random: &Cell<u32>,
     descriptor: u32,
     context: &TxContext,
     expects_ack: bool,
@@ -271,7 +270,7 @@ pub(crate) fn build_frame_duration<M: Hw>(
     let descriptor = TxDescriptorAddress::new(descriptor);
     mmio.write(descriptor.command(), 0);
 
-    let random = (next_retry_random24() as u16) & contention_window(context);
+    let random = (next_retry_random24(retry_random) as u16) & contention_window(context);
     mmio.write(descriptor.flags(), (u32::from(random) & 0x0fff) << 10);
 
     let duration_word = if expects_ack {

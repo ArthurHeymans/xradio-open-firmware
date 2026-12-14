@@ -47,8 +47,9 @@ impl PreparedProbePublication {
     /// The reservation and all pipe/MMIO state must remain exclusively owned;
     /// the event and completion services must run after publication.
     #[cfg(target_arch = "arm")]
-    pub fn publish(
+    pub(crate) fn publish(
         self,
+        mac: &MacTx,
         backend: &mut SingleProbeMacBackend,
     ) -> Result<PublishedProbePublication, ProbeBuildError> {
         let pipes = pipes();
@@ -89,6 +90,7 @@ impl PreparedProbePublication {
         execute_single_probe_publication(
             &mut Mmio,
             pipes,
+            &mac.retry_random,
             SingleProbePublicationInput {
                 pipe: self.pipe,
                 slot: self.slot,
@@ -519,7 +521,7 @@ pub fn service_active_probe(
             return ActiveProbeReport::Failed { opportunity, error };
         }
     };
-    let published = match prepared.publish(&mut runtime.backend) {
+    let published = match prepared.publish(&engine.mac, &mut runtime.backend) {
         Ok(published) => published,
         Err(error) => {
             runtime.diagnostic = 0xf100 | error as u16;
@@ -637,7 +639,7 @@ pub fn service_host_management_tx(
                 };
             }
         };
-    let published = match prepared.publish(&mut runtime.backend) {
+    let published = match prepared.publish(&engine.mac, &mut runtime.backend) {
         Ok(published) => published,
         Err(error) => {
             return HostManagementTxReport::Failed {

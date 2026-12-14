@@ -362,7 +362,7 @@ fn single_probe_publication_preserves_vendor_trigger_and_go_order() {
     context.frame_kind.set(0xff);
     context.interface.set(0);
     context.access_category.set(0);
-    RETRY_RANDOM_STATE.set(1);
+    let retry_random = core::cell::Cell::new(1);
     let low_mac = crate::mac::low_mac();
     let pas = low_mac.pas(0_usize);
     pas.contention_window[0].set(0);
@@ -374,6 +374,7 @@ fn single_probe_publication_preserves_vendor_trigger_and_go_order() {
     let result = execute_single_probe_publication(
         &mut mmio,
         &pipes,
+        &retry_random,
         SingleProbePublicationInput {
             pipe: 0,
             slot: 0,
@@ -469,7 +470,8 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
         pipe.slot(3).reserve(id, kind.expected_status());
         pipe.slot(3).prefix.set(Some(kind));
         pipe.slot(0).reserve(id, response);
-        execute_protected_publication(&mut mmio, &pipes, 0, 0, id);
+        let retry_random = core::cell::Cell::new(0x1234_5678);
+        execute_protected_publication(&mut mmio, &pipes, &retry_random, 0, 0, id);
         assert_eq!((pipe.current.get(), pipe.last.get()), (3, 0));
         assert_eq!(pipes.active_tx.get(), 2);
         assert_eq!(pipe.slot(3).duration.get(), prefix.slot_duration());
@@ -500,7 +502,7 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
         let mut retry_mmio = MockHw::new();
         let cursor = 0x4000_ff0f;
         retry_mmio.set(ring.cursor_and_pending_mask(), cursor);
-        execute_protected_retry(&mut retry_mmio, &pipes, 0, id, 0x100, true);
+        execute_protected_retry(&mut retry_mmio, &pipes, &retry_random, 0, id, 0x100, true);
         assert_eq!(retry_mmio.get(ring.cursor_and_pending_mask()), 0x5800_0006);
         assert_eq!(
             retry_mmio.get(PIPE_IRQ_PENDING),
@@ -520,7 +522,7 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
             // A failed RTS retries just that slot and leaves data accounting alone.
             let mut rts_mmio = MockHw::new();
             rts_mmio.set(ring.cursor_and_pending_mask(), 0x5800_000f);
-            execute_protected_retry(&mut rts_mmio, &pipes, 0, id, 0x100, true);
+            execute_protected_retry(&mut rts_mmio, &pipes, &retry_random, 0, id, 0x100, true);
             assert_eq!(rts_mmio.get(ring.cursor_and_pending_mask()), 0x5800_0007);
             assert_eq!(rts_mmio.get(PIPE_IRQ_PENDING), 0_u32.wrapping_sub(0x101));
             assert_eq!(pipes.active_tx.get(), 2);
@@ -530,7 +532,7 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
         if kind == Protection::CtsToSelf {
             let mut cck_mmio = MockHw::new();
             cck_mmio.set(ring.cursor_and_pending_mask(), cursor);
-            execute_protected_retry(&mut cck_mmio, &pipes, 0, id, 0x100, false);
+            execute_protected_retry(&mut cck_mmio, &pipes, &retry_random, 0, id, 0x100, false);
             assert_eq!(cck_mmio.get(ring.cursor_and_pending_mask()), cursor & !1);
             assert_eq!(
                 cck_mmio.get(packet_ram::tx_command(0, 3) as u32 + 8),
