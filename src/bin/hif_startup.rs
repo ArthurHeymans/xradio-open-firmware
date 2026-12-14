@@ -65,11 +65,12 @@ impl<T> BootValue<T> {
     }
 }
 
-static HIF_RING_STATE: SingleBootCell<HifRingState> = SingleBootCell::new();
-static HIF_QUEUES: SingleBootCell<HifQueues> = SingleBootCell::new();
+static HIF_RING_STATE: BootValue<HifRingState> = BootValue::new(HifRingState::new());
+static HIF_QUEUES: BootValue<HifQueues> = BootValue::new(HifQueues::new());
 static TRANSPORT: SingleBootCell<Transport> = SingleBootCell::new();
-static RESPONSE_SCRATCH: SingleBootCell<[u8; SHARED_BUFFER_SIZE]> = SingleBootCell::new();
-static HOST_TX_DRIVER: SingleBootCell<HostTxDriver> = SingleBootCell::new();
+static RESPONSE_SCRATCH: BootValue<[u8; SHARED_BUFFER_SIZE]> =
+    BootValue::new([0; SHARED_BUFFER_SIZE]);
+static HOST_TX_DRIVER: BootValue<HostTxDriver> = BootValue::new(HostTxDriver::new());
 static TX_ENGINE: BootValue<tx::TxEngine> = BootValue::new(tx::TxEngine::new());
 static CRYPTO: BootValue<Crypto> = BootValue::new(Crypto::new());
 static RADIO: BootValue<Radio> = BootValue::new(Radio::new());
@@ -193,8 +194,8 @@ fn main() -> ! {
     unsafe {
         crypto.run_self_test();
     }
-    let hif_ring_state = unsafe { HIF_RING_STATE.init_with(HifRingState::new) };
-    let hif_queues = unsafe { HIF_QUEUES.init_with(HifQueues::new) };
+    let hif_ring_state = unsafe { HIF_RING_STATE.take() };
+    let hif_queues = unsafe { HIF_QUEUES.take() };
     let transport =
         unsafe { TRANSPORT.init_with(|| Transport::initialize(hif_ring_state, hif_queues)) };
     let tx_engine = unsafe { TX_ENGINE.take() };
@@ -252,8 +253,8 @@ fn main() -> ! {
     // Command responses and retained class-0 confirmations are copied into
     // their original 1632-byte request buffers before publication. This buffer
     // is scratch only and is never exposed through a HIF descriptor.
-    let response_scratch = unsafe { RESPONSE_SCRATCH.init_with(|| [0; SHARED_BUFFER_SIZE]) };
-    let host_tx_driver = unsafe { HOST_TX_DRIVER.init_with(HostTxDriver::new) };
+    let response_scratch = unsafe { RESPONSE_SCRATCH.take() };
+    let host_tx_driver = unsafe { HOST_TX_DRIVER.take() };
     let firmware = Firmware::new(
         transport,
         tx_engine,

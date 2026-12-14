@@ -596,7 +596,7 @@ pub fn channel_tx_power_from_rate_table(
     second_column: bool,
 ) -> Result<i16, ChannelPowerError> {
     let sdd = self::calibration();
-    Ok(channel_tx_power_from_sdd(&sdd, channel, second_column))
+    Ok(channel_tx_power_from_sdd(sdd, channel, second_column))
 }
 
 /// Publish threshold and both channel TX-power values to the PHY software
@@ -615,8 +615,8 @@ pub fn publish_channel_power(channel: u8) -> Result<(i16, i16, i16), ChannelPowe
         .channel_threshold_correction(threshold_id, u16::from(channel))
         .ok_or(ChannelPowerError::InvalidThresholdTable)?;
     self::state().threshold.set(threshold as u16 as i16);
-    let first = channel_tx_power_from_sdd(&sdd, channel, false);
-    let second = channel_tx_power_from_sdd(&sdd, channel, true);
+    let first = channel_tx_power_from_sdd(sdd, channel, false);
+    let second = channel_tx_power_from_sdd(sdd, channel, true);
     set_channel_power_limits(first, second);
     Ok((threshold, first, second))
 }
@@ -875,7 +875,7 @@ pub fn program_all_tx_gain_slots(power_tenths_dbm: i32) -> Result<(), GainProgra
                 .wrapping_add(requested_offset);
             let second_limit = rate_limit.min(if rate > 1 { high_limit } else { low_limit });
             let result = compute_gain_entry(gain_computation_input_from(
-                &sdd,
+                sdd,
                 profile,
                 rate,
                 requested_offset,

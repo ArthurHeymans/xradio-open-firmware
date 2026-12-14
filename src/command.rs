@@ -442,20 +442,22 @@ fn dispatch_single_request(
                 status_response(status, output)
             }
             Request::Join(request) => {
-                power_save.reset();
                 let status = match request {
-                    Ok(join_request) => join::activate_sta(
-                        events,
-                        crypto,
-                        radio,
-                        scan.active_interface().is_some(),
-                        configuration.station_id(),
-                        interface,
-                        &join_request,
-                    )
-                    .map(|_| beacons.join(join_request.beacon_interval))
-                    .map(|()| 0)
-                    .unwrap_or(STATUS_FAILURE),
+                    Ok(_) if scan.active_interface().is_some() => STATUS_FAILURE,
+                    Ok(join_request) => {
+                        power_save.reset();
+                        join::activate_sta(
+                            events,
+                            crypto,
+                            radio,
+                            configuration.station_id(),
+                            interface,
+                            &join_request,
+                        )
+                        .map(|_| beacons.join(join_request.beacon_interval))
+                        .map(|()| 0)
+                        .unwrap_or(STATUS_FAILURE)
+                    }
                     Err(_) => STATUS_FAILURE,
                 };
                 if status == 0 && request.is_ok_and(|request| request.wants_complete_indication()) {
@@ -528,26 +530,26 @@ fn dispatch_single_request(
             // implemented. A complete status word lets cw1200 fail the
             // command cleanly instead of proceeding on false assumptions.
             Request::Start(request) => {
-                let status = request
-                    .ok()
-                    .and_then(|request| {
-                        let scanning = scan.active_interface().is_some();
-                        match request.mode {
-                            StartMode::Listen => join::listen(events, scanning, &request).ok(),
+                let status = if scan.active_interface().is_some() {
+                    STATUS_FAILURE
+                } else {
+                    request
+                        .ok()
+                        .and_then(|request| match request.mode {
+                            StartMode::Listen => join::listen(events, &request).ok(),
                             StartMode::AccessPoint => ap
                                 .start(
                                     events,
                                     crypto,
                                     radio,
-                                    scanning,
                                     configuration.station_id(),
                                     interface,
                                     &request,
                                 )
                                 .ok(),
-                        }
-                    })
-                    .map_or(STATUS_FAILURE, |()| 0);
+                        })
+                        .map_or(STATUS_FAILURE, |()| 0)
+                };
                 status_response(status, output)
             }
             Request::BeaconTransmit(enable) => {

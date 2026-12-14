@@ -12,7 +12,7 @@ pub use calibration::*;
 pub use channel::*;
 
 use crate::global::Global;
-use core::cell::Cell;
+use core::cell::{Cell, UnsafeCell};
 use core::mem::MaybeUninit;
 use tock_registers::interfaces::{ReadWriteable, Readable};
 
@@ -148,19 +148,24 @@ pub fn state() -> &'static PhyState {
 
 /// Calibration from the host's SDD file, parsed when it arrives; kept apart
 /// from the PHY's runtime state.
-static CALIBRATION: Global<Cell<crate::configuration::SddCalibration>> =
-    Global::new(Cell::new(crate::configuration::SddCalibration::ZERO));
+static CALIBRATION: Global<UnsafeCell<crate::configuration::SddCalibration>> =
+    Global::new(UnsafeCell::new(crate::configuration::SddCalibration::ZERO));
 
-pub fn calibration() -> crate::configuration::SddCalibration {
-    CALIBRATION.get()
+/// The parsed SDD calibration. The cooperative firmware loop is the only
+/// writer, and only [`calibrate`] mutates it; callers borrow it for the
+/// duration of one expression.
+pub fn calibration() -> &'static crate::configuration::SddCalibration {
+    // SAFETY: single-threaded cooperative loop; no caller holds this borrow
+    // across `calibrate`.
+    unsafe { &*CALIBRATION.get() }
 }
 
 /// Take the calibration elements present in the SDD file `sdd`; the others
 /// keep their values, as the vendor's per-element callbacks do.
 pub fn calibrate(sdd: &[u8]) {
-    let mut calibration = CALIBRATION.get();
+    // SAFETY: see [`calibration`]; `calibrate` runs only from the command lane.
+    let calibration = unsafe { &mut *CALIBRATION.get() };
     calibration.apply(sdd);
-    CALIBRATION.set(calibration);
     let element = |id| crate::configuration::sdd_element(sdd, id);
     let phy = state();
     if let Some(reference) = element(0xc5).and_then(|data| <[u8; 2]>::try_from(data).ok()) {

@@ -59,22 +59,20 @@ impl AccessPoint {
 
     /// START: become an access point on `interface`.
     #[cfg(target_arch = "arm")]
-    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
         engine: &crate::tx::TxEngine,
         crypto: &mut crate::crypto::Crypto,
         radio: &mut crate::radio::Radio,
-        scanning: bool,
         station_id: Option<[u8; 6]>,
         interface: crate::vif::Interface,
         request: &crate::wsm::StartRequest<'_>,
     ) -> Result<(), ApError> {
+        let own_mac = crate::join::validate_ap_start(engine, station_id, interface, request)
+            .map_err(ApError::Join)?;
         self.stop();
-        crate::join::activate_ap(
-            engine, crypto, radio, scanning, station_id, interface, request,
-        )
-        .map_err(ApError::Join)?;
+        crate::join::activate_ap(engine, crypto, radio, own_mac, interface, request)
+            .map_err(ApError::Join)?;
         self.bss = Some(Bss {
             interface: interface.index(),
             interval_us: u64::from(request.beacon_interval.max(1)) * 1024,
