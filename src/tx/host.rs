@@ -6,8 +6,6 @@
 //! link), PAS-queued (FIFO in the PAS ring, counted as active), reserved on a
 //! pipe slot and finally scheduled on the MAC.
 
-#[cfg(target_arch = "arm")]
-use crate::global::Global;
 use core::cell::Cell;
 
 #[cfg(target_arch = "arm")]
@@ -113,14 +111,17 @@ impl RetainedHostTx {
     }
 
     /// Cancel a context that is not yet on hardware.
-    pub fn cancel_before_pas(self) -> Result<crate::hif::RequestReleaseToken, CancelError> {
+    pub fn cancel_before_pas(
+        self,
+        engine: &super::TxEngine,
+    ) -> Result<crate::hif::RequestReleaseToken, CancelError> {
         match self.phase {
             HostTxPhase::Submitted
             | HostTxPhase::Classified
             | HostTxPhase::PostCryptoQueued
             | HostTxPhase::PendingEligible => {}
             HostTxPhase::PasQueued => {
-                PAS_RING.remove(self.context)?;
+                engine.mac.pas.remove(self.context)?;
                 release_pas_accounting();
             }
             HostTxPhase::SchedulerReserved | HostTxPhase::Scheduled | HostTxPhase::Completing => {
@@ -548,26 +549,18 @@ const PAS_RING_SIZE: usize = 64;
 
 /// FIFO of frames released to PAS scheduling. Reservation takes entries out
 /// of the middle and leaves holes; compaction runs lazily when the ring fills.
-struct PasRing {
+pub(crate) struct PasRing {
     head: Cell<u8>,
     tail: Cell<u8>,
     entries: [Cell<Option<ContextId>>; PAS_RING_SIZE],
 }
-
-#[cfg(target_arch = "arm")]
-static PAS_RING: Global<PasRing> = Global::new(PasRing {
-    head: Cell::new(0),
-    tail: Cell::new(0),
-    entries: [const { Cell::new(None) }; PAS_RING_SIZE],
-});
 
 const fn next_index(index: u8) -> u8 {
     index.wrapping_add(1) & (PAS_RING_SIZE as u8 - 1)
 }
 
 impl PasRing {
-    #[cfg(test)]
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             head: Cell::new(0),
             tail: Cell::new(0),
@@ -686,13 +679,16 @@ fn release_pas_accounting() {
 }
 
 #[cfg(target_arch = "arm")]
-fn release_pending_to_pas(retained: &mut RetainedHostTx) -> Result<(), PendingServiceError> {
+fn release_pending_to_pas(
+    mac: &super::MacTx,
+    retained: &mut RetainedHostTx,
+) -> Result<(), PendingServiceError> {
     crate::tx::prepare_single_frame_pas_timing(retained.context.get())
         .map_err(PendingServiceError::Timing)?;
     if !claim_pas_accounting() {
         return Err(PendingServiceError::PhyState);
     }
-    if let Err(error) = PAS_RING.push(retained.context) {
+    if let Err(error) = mac.pas.push(retained.context) {
         release_pas_accounting();
         return Err(error);
     }
@@ -704,12 +700,13 @@ fn release_pending_to_pas(retained: &mut RetainedHostTx) -> Result<(), PendingSe
 /// or release it to PAS scheduling.
 #[cfg(target_arch = "arm")]
 pub fn service_pending(
+    engine: &super::TxEngine,
     retained: &mut RetainedHostTx,
 ) -> Result<PendingServiceReport, PendingServiceError> {
     if retained.phase == HostTxPhase::PendingEligible {
         // A frame the PAS cannot take is retried, but not past its lifetime,
         // and not at all when it cannot be timed: it would never confirm.
-        return match release_pending_to_pas(retained) {
+        return match release_pending_to_pas(&engine.mac, retained) {
             Ok(()) => Ok(PendingServiceReport::PasQueued),
             Err(PendingServiceError::Timing(_)) => Ok(PendingServiceReport::Complete(10)),
             Err(_) if submission_expired(retained.context) => {
@@ -763,7 +760,7 @@ pub fn service_pending(
         }
         PendingTaskDecision::ReleaseToPas => {
             retained.phase = HostTxPhase::PendingEligible;
-            release_pending_to_pas(retained)?;
+            release_pending_to_pas(&engine.mac, retained)?;
             Ok(PendingServiceReport::PasQueued)
         }
     }
@@ -821,11 +818,14 @@ pub fn scheduled_pipe(retained: &RetainedHostTx) -> u8 {
 
 /// Remove an unscheduled PAS frame for rejection/expiry confirmation.
 #[cfg(target_arch = "arm")]
-pub fn reject_unscheduled_pas(retained: &mut RetainedHostTx) -> Result<(), CancelError> {
+pub fn reject_unscheduled_pas(
+    engine: &super::TxEngine,
+    retained: &mut RetainedHostTx,
+) -> Result<(), CancelError> {
     if retained.phase != HostTxPhase::PasQueued {
         return Err(CancelError::HardwareOwned);
     }
-    PAS_RING.remove(retained.context)?;
+    engine.mac.pas.remove(retained.context)?;
     release_pas_accounting();
     retained.phase = HostTxPhase::PendingEligible;
     Ok(())
@@ -892,7 +892,7 @@ impl HostSchedulerReservation {
     }
 
     /// Restore software ownership before any pipe producer or hardware trigger.
-    pub fn cancel(self, retained: &mut RetainedHostTx) -> bool {
+    pub fn cancel(self, engine: &super::TxEngine, retained: &mut RetainedHostTx) -> bool {
         if retained.context != self.context || retained.phase != HostTxPhase::SchedulerReserved {
             return false;
         }
@@ -904,7 +904,7 @@ impl HostSchedulerReservation {
         if let Some((slot, image)) = self.original_prefix {
             pipes().pipe(self.pipe).slot(slot).restore(image);
         }
-        if !PAS_RING.push_front(self.context) {
+        if !engine.mac.pas.push_front(self.context) {
             release_pas_accounting();
             retained.phase = HostTxPhase::PendingEligible;
             return false;
@@ -918,7 +918,7 @@ impl HostSchedulerReservation {
 /// so it goes out before newer frames: the recipient only accepts frames
 /// within its window of the oldest one it is missing.
 #[cfg(target_arch = "arm")]
-pub(crate) fn requeue_at_pas_head(id: ContextId) -> bool {
+pub(crate) fn requeue_at_pas_head(mac: &super::MacTx, id: ContextId) -> bool {
     let context = id.get();
     // Undo the aggregate's changes; the retry bit marks the retransmission.
     let mut flags = context.flags.get();
@@ -931,7 +931,7 @@ pub(crate) fn requeue_at_pas_head(id: ContextId) -> bool {
     if crate::tx::prepare_single_frame_pas_timing(context).is_err() || !claim_pas_accounting() {
         return false;
     }
-    if !PAS_RING.push_front(id) {
+    if !mac.pas.push_front(id) {
         release_pas_accounting();
         return false;
     }
@@ -946,23 +946,24 @@ pub fn submission_expired(id: ContextId) -> bool {
 
 /// Take a queued frame off the PAS ring; returns what `restore_to_pas` needs.
 #[cfg(target_arch = "arm")]
-pub(crate) fn take_from_pas(id: ContextId) -> Option<(u8, u8)> {
-    let position = PAS_RING.position(id)?;
-    Some((position, PAS_RING.take(position)))
+pub(crate) fn take_from_pas(mac: &super::MacTx, id: ContextId) -> Option<(u8, u8)> {
+    let position = mac.pas.position(id)?;
+    Some((position, mac.pas.take(position)))
 }
 
 #[cfg(target_arch = "arm")]
-pub(crate) fn restore_to_pas(id: ContextId, position: u8, original_head: u8) {
-    PAS_RING.restore(id, position, original_head);
+pub(crate) fn restore_to_pas(mac: &super::MacTx, id: ContextId, position: u8, original_head: u8) {
+    mac.pas.restore(id, position, original_head);
 }
 
 /// Contexts on the PAS ring, head first.
 #[cfg(target_arch = "arm")]
-pub fn queued_pas_in_order() -> impl Iterator<Item = ContextId> {
-    let tail = PAS_RING.tail.get();
-    core::iter::successors(Some(PAS_RING.head.get()), |&index| Some(next_index(index)))
+pub fn queued_pas_in_order(engine: &super::TxEngine) -> impl Iterator<Item = ContextId> + '_ {
+    let pas = &engine.mac.pas;
+    let tail = pas.tail.get();
+    core::iter::successors(Some(pas.head.get()), |&index| Some(next_index(index)))
         .take_while(move |&index| index != tail)
-        .filter_map(|index| PAS_RING.entry(index).get())
+        .filter_map(|index| pas.entry(index).get())
 }
 
 /// Select one PAS-ring frame, reserve its mapped idle pipe slot, and emit the
@@ -1016,7 +1017,7 @@ fn reserve_non_aggregate_scheduler_at(
         .unwrap_or(crate::tx::ProtectionPolicy::DISABLED);
     crate::tx::apply_protection_policy(id, policy).map_err(SchedulerReserveError::Descriptor)?;
     let pipe = scheduled_pipe(retained);
-    let ring_position = PAS_RING.position(id);
+    let ring_position = engine.mac.pas.position(id);
     let decision = non_aggregate_scheduler_decision(NonAggregateSchedulerInput {
         expired: pas_submission_expired(context.submit_timer.get(), crate::platform::timer_now()),
         pipe,
@@ -1066,7 +1067,7 @@ fn reserve_non_aggregate_scheduler_at(
     let command = packet_ram::tx_command(usize::from(pipe), usize::from(slot)) as u32;
     let original_flags = context.flags.get();
 
-    let original_ring_head = PAS_RING.take(ring_position);
+    let original_ring_head = engine.mac.pas.take(ring_position);
     let mut flags = original_flags;
     flags.suppress_success_backoff |=
         protected.is_some_and(|timing| timing.kind == Protection::CtsToSelf);
@@ -1093,7 +1094,10 @@ fn reserve_non_aggregate_scheduler_at(
         Ok(())
     });
     if let Err(error) = emitted {
-        PAS_RING.restore(id, ring_position, original_ring_head);
+        engine
+            .mac
+            .pas
+            .restore(id, ring_position, original_ring_head);
         context.flags.set(original_flags);
         record.slot(slot).restore(original_slot);
         if let Some((prefix, image)) = original_prefix {

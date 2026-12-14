@@ -232,7 +232,7 @@ impl Firmware {
         self.ap
             .service(self.configuration, self.tx_engine.tbtt_events());
         // Start encrypting what the command lane admitted.
-        self.host_tx_driver.seal(self.crypto, &self.tx_engine.ba);
+        self.host_tx_driver.seal(self.crypto, self.tx_engine);
         self.doze_receiver_if_idle();
     }
 
@@ -317,7 +317,7 @@ impl Firmware {
                         self.host_tx_driver.bar_ready(link, tid, ssn)
                     })
                     .is_some());
-        self.host_tx_driver.seal(self.crypto, &self.tx_engine.ba);
+        self.host_tx_driver.seal(self.crypto, self.tx_engine);
         self.host_tx_driver.service(
             self.tx_engine,
             self.radio.fifo(),

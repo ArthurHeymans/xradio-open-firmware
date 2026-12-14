@@ -397,7 +397,7 @@ fn dispatch_single_request(
                     Ok(_) => {
                         ap.stop();
                         power_save.reset();
-                        host_tx_driver.reset(crypto);
+                        host_tx_driver.reset(events, crypto);
                         beacons.reset();
                         if join::reset(events, crypto, radio, interface) {
                             0

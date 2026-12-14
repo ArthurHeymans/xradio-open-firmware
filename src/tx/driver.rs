@@ -200,7 +200,7 @@ impl HostTxDriver {
     /// Encrypt admitted frames in admission order and queue them as pending:
     /// collect the frame the engine finished, start the next. Returns while
     /// the engine works on a frame or is busy with RX.
-    pub fn seal(&mut self, crypto: &mut Crypto, ba: &tx::ba::PeerSessions) {
+    pub fn seal(&mut self, crypto: &mut Crypto, engine: &tx::TxEngine) {
         loop {
             if let Some((index, job)) = self.sealing.take() {
                 match crypto.poll(job) {
@@ -208,7 +208,7 @@ impl HostTxDriver {
                         self.sealing = Some((index, job));
                         return;
                     }
-                    Ok(outcome) => self.sealed(index, outcome.is_ok(), ba),
+                    Ok(outcome) => self.sealed(index, outcome.is_ok(), engine),
                 }
             }
             let Some(index) = self.oldest_classified() else {
@@ -227,10 +227,10 @@ impl HostTxDriver {
                 hardware: None,
             });
             match started {
-                Ok(Started::Plain) => self.sealed(index, true, ba),
+                Ok(Started::Plain) => self.sealed(index, true, engine),
                 Ok(Started::Running(job)) => self.sealing = Some((index, job)),
                 Ok(Started::Busy) => return,
-                Err(_) => self.sealed(index, false, ba),
+                Err(_) => self.sealed(index, false, engine),
             }
         }
     }
@@ -243,7 +243,7 @@ impl HostTxDriver {
     }
 
     /// Queue a sealed frame as pending, or fail it back to the host.
-    fn sealed(&mut self, index: usize, encrypted: bool, ba: &tx::ba::PeerSessions) {
+    fn sealed(&mut self, index: usize, encrypted: bool, engine: &tx::TxEngine) {
         let Some(HostTxState::Owned {
             mut retained,
             hardware: None,
@@ -260,9 +260,9 @@ impl HostTxDriver {
                 hardware: None,
             });
         } else {
-            Self::notify_given_up(ba, retained.context());
+            Self::notify_given_up(&engine.ba, retained.context());
             self.enqueue_confirmation(index);
-            self.states[index] = Some(Self::cancelled_confirmation(retained));
+            self.states[index] = Some(Self::cancelled_confirmation(engine, retained));
         }
     }
 
@@ -489,7 +489,7 @@ impl HostTxDriver {
         let mut standalone = [false; HOST_CONTEXT_COUNT];
         let mut candidate_order = [usize::MAX; HOST_CONTEXT_COUNT];
         let mut ready_count = 0;
-        for index in tx::queued_pas_in_order().filter_map(tx::ContextId::host_index) {
+        for index in tx::queued_pas_in_order(engine).filter_map(tx::ContextId::host_index) {
             let Some(HostTxState::Owned {
                 retained,
                 hardware: None,
@@ -558,7 +558,7 @@ impl HostTxDriver {
         let first_reservation = match tx::reserve_non_aggregate_scheduler(&mut first, engine) {
             Ok(reservation) => reservation,
             Err(tx::SchedulerReserveError::Expired) => {
-                if tx::reject_unscheduled_pas(&mut first).is_ok() {
+                if tx::reject_unscheduled_pas(engine, &mut first).is_ok() {
                     let _ = first.transition(tx::HostTxPhase::Completing);
                     Self::notify_given_up(&engine.ba, first.context());
                     self.enqueue_confirmation(first_index);
@@ -865,10 +865,10 @@ impl HostTxDriver {
                     // Retried, but not past the frame's lifetime: it
                     // would never confirm.
                     Err((reservation, _)) if tx::submission_expired(retained.context()) => {
-                        let _ = reservation.cancel(&mut retained);
+                        let _ = reservation.cancel(engine, &mut retained);
                         Self::notify_given_up(&engine.ba, retained.context());
                         self.enqueue_confirmation(index);
-                        Self::cancelled_confirmation(retained)
+                        Self::cancelled_confirmation(engine, retained)
                     }
                     Err((reservation, _)) => HostTxState::Reserved {
                         retained,
@@ -884,7 +884,7 @@ impl HostTxDriver {
                     retained.phase(),
                     tx::HostTxPhase::PostCryptoQueued | tx::HostTxPhase::PendingEligible
                 ) {
-                    match tx::service_pending(&mut retained) {
+                    match tx::service_pending(engine, &mut retained) {
                         Ok(tx::PendingServiceReport::Complete(status)) => {
                             let _ = retained.transition(tx::HostTxPhase::Completing);
                             Self::notify_given_up(&engine.ba, retained.context());
@@ -934,7 +934,7 @@ impl HostTxDriver {
                             return;
                         }
                         Err(tx::SchedulerReserveError::Expired) => {
-                            if { tx::reject_unscheduled_pas(&mut retained) }.is_ok() {
+                            if { tx::reject_unscheduled_pas(engine, &mut retained) }.is_ok() {
                                 let _ = retained.transition(tx::HostTxPhase::Completing);
                                 Self::notify_given_up(&engine.ba, retained.context());
                                 self.enqueue_confirmation(index);
@@ -1055,7 +1055,7 @@ impl HostTxDriver {
     /// Convert every reversible owner into a failure confirmation. Scheduled
     /// hardware ownership remains until normal completion; a frame the AES
     /// engine works on is waited out first.
-    pub fn reset(&mut self, crypto: &mut Crypto) {
+    pub fn reset(&mut self, engine: &tx::TxEngine, crypto: &mut Crypto) {
         if let Some((_, job)) = self.sealing.take() {
             crypto.abandon(job);
         }
@@ -1070,22 +1070,22 @@ impl HostTxDriver {
                     reservation,
                     ..
                 } => {
-                    let _ = reservation.cancel(&mut retained);
+                    let _ = reservation.cancel(engine, &mut retained);
                     self.enqueue_confirmation(index);
-                    Self::cancelled_confirmation(retained)
+                    Self::cancelled_confirmation(engine, retained)
                 }
                 HostTxState::Owned { retained, .. }
                     if retained.phase() != tx::HostTxPhase::Scheduled =>
                 {
                     self.enqueue_confirmation(index);
-                    Self::cancelled_confirmation(retained)
+                    Self::cancelled_confirmation(engine, retained)
                 }
                 state @ HostTxState::Owned { .. } => state,
             });
         }
     }
 
-    fn cancelled_confirmation(retained: tx::RetainedHostTx) -> HostTxState {
+    fn cancelled_confirmation(engine: &tx::TxEngine, retained: tx::RetainedHostTx) -> HostTxState {
         let context = retained.context();
         let packet_id = retained.packet_id();
         let fields = tx::confirmation_fields(context);
@@ -1093,7 +1093,7 @@ impl HostTxDriver {
         let rate_try = fields.rate_try;
         let release = {
             retained
-                .cancel_before_pas()
+                .cancel_before_pas(engine)
                 .expect("reversible host TX cancellation")
         };
         HostTxState::Confirming {

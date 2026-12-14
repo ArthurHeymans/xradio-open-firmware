@@ -163,7 +163,7 @@ pub fn publish_aggregate(
     let mut taken: [Option<(u8, u8)>; MAX_MEMBERS] = [None; MAX_MEMBERS];
     let mut failure = None;
     for (index, &id) in members.iter().enumerate() {
-        let Some(ring) = take_from_pas(id) else {
+        let Some(ring) = take_from_pas(&engine.mac, id) else {
             failure = Some(ProbeBuildError::UnsupportedPublicationShape);
             break;
         };
@@ -181,7 +181,7 @@ pub fn publish_aggregate(
     if let Some(error) = failure {
         for (&member, ring) in members.iter().zip(taken).rev() {
             if let Some((position, head)) = ring {
-                restore_to_pas(member, position, head);
+                restore_to_pas(&engine.mac, member, position, head);
             }
         }
         return Err(error);
@@ -384,7 +384,7 @@ fn resolve(mac: &MacTx, record: &Record, delivered: u16) {
                     rate_try.set((rate_try.get() & !(0x0f << shift)) | ((attempts + 1) << shift));
                 }
             }
-            if !requeue_at_pas_head(*id) {
+            if !requeue_at_pas_head(mac, *id) {
                 *status = 0x0b;
             }
         }

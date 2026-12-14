@@ -100,6 +100,8 @@ pub(crate) struct MacTx {
     pub(crate) completions: CompletionRing,
     #[cfg(target_arch = "arm")]
     pub(crate) aggregates: aggregate::Aggregates,
+    #[cfg(target_arch = "arm")]
+    pub(crate) pas: PasRing,
 }
 
 impl MacTx {
@@ -116,6 +118,8 @@ impl MacTx {
             completions: CompletionRing::new(),
             #[cfg(target_arch = "arm")]
             aggregates: aggregate::Aggregates::new(),
+            #[cfg(target_arch = "arm")]
+            pas: PasRing::new(),
         }
     }
 }
