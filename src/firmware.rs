@@ -226,7 +226,7 @@ impl Firmware {
         self.service_rx(host_request_waiting);
         // Not with the receiver dozing: a scan would start from a halted
         // PHY, and a frame would go out unheard. The next pass wakes it.
-        if self.power_save.receiver() == crate::power_save::Receiver::On {
+        if !vif::is_dozing() {
             self.service_command(self.now);
         }
         self.ap.service(self.configuration);
@@ -241,7 +241,7 @@ impl Firmware {
     /// request to resend. The host reading what we sent it is no reason: the
     /// receiver would stay on until the next beacon.
     fn wake_receiver_if_needed(&mut self) {
-        if let crate::power_save::Receiver::Dozing { .. } = self.power_save.receiver() {
+        if vif::is_dozing() {
             let now = self.now;
             if self.power_save.wants_receiver(now)
                 || self.transport.request_pending()
@@ -255,6 +255,7 @@ impl Firmware {
                     crate::halt_always!();
                 }
                 self.power_save.woke();
+                vif::end_doze();
             }
         }
     }
@@ -263,15 +264,18 @@ impl Firmware {
     /// and PHY until just before a selected beacon, bounded by DTIM and BSS
     /// loss.
     fn doze_receiver_if_idle(&mut self) {
-        if !self.power_save.may_doze() || self.scan.active_interface().is_some() || !self.settled()
-        {
+        if !self.power_save.may_doze() || vif::is_scanning() || !self.settled() {
             return;
         }
         let now = self.now;
         if let Some(wake_at) = self.power_save.doze_until(now, self.beacons.wake_in(now)) {
             #[cfg(target_arch = "arm")]
-            if crate::phy::doze_receiver() {
-                self.power_save.dozed(wake_at);
+            if vif::begin_doze() {
+                if crate::phy::doze_receiver() {
+                    self.power_save.dozed(wake_at);
+                } else {
+                    vif::end_doze();
+                }
             }
         }
     }
@@ -351,7 +355,7 @@ impl Firmware {
         // unheard, and their retries keep the publisher from the scan's
         // probes.
         if !key_change_pending
-            && self.scan.active_interface().is_none()
+            && !vif::is_scanning()
             && self.pending_tx_confirmation.is_none()
             && !tx::host_management_runtime_active(self.tx_engine)
             && self.host_tx_driver.hardware_idle()
@@ -455,7 +459,7 @@ impl Firmware {
             self.pending_indications.channel_switch = false;
         }
         // Off channel no beacon can arrive.
-        if self.scan.active_interface().is_some() {
+        if vif::is_scanning() {
             self.beacons.restart(self.now);
         } else {
             self.beacons.poll(self.now);
@@ -577,7 +581,11 @@ impl Firmware {
         // a full ring from overwriting an unreclaimed zero-copy RX token.
         if self.pending_scan_completion.is_none() {
             self.radio.reclaim(self.transport);
+            let scanning = vif::is_scanning();
             self.pending_scan_completion = self.scan.service(self.tx_engine, self.radio);
+            if scanning && self.pending_scan_completion.is_some() {
+                vif::finish_scan();
+            }
         }
 
         let mut probe_ssid = [0_u8; scan::MAX_SSID_LEN];
@@ -657,10 +665,10 @@ impl Firmware {
         // until the host declared the AP lost.
         let reserve = u32::from(host_request_waiting);
         if self.pending_scan_completion.is_none() && self.transport.spare_publications() > reserve {
-            if let (Some(if_id), Some(channel)) =
-                (self.scan.active_interface(), self.scan.active_channel())
-            {
-                if let Some(indication) = self.radio.poll_scan_indication(if_id, channel) {
+            if let Some(if_id) = vif::scanning_interface() {
+                if let Some(channel) = self.scan.active_channel()
+                    && let Some(indication) = self.radio.poll_scan_indication(if_id, channel)
+                {
                     self.transport.publish_radio(indication);
                 }
             } else if let Some(if_id) = vif::active_interface() {

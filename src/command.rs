@@ -307,13 +307,29 @@ fn dispatch_single_request(
                 encode_configuration_response(station_id, tx_power_ranges, output)
             }
             Request::StartScan(request) => {
-                let status = match request.map(|request| scan.begin(&request, request_if_id)) {
-                    Ok(Ok(())) => {
-                        power_save.invalidate_beacon();
-                        0
+                let status = match request {
+                    Ok(_) if vif::is_scanning() => 4,
+                    Ok(request) => {
+                        if !vif::begin_scan(request_if_id) {
+                            4
+                        } else {
+                            match scan.begin(&request, request_if_id) {
+                                Ok(()) => {
+                                    power_save.invalidate_beacon();
+                                    0
+                                }
+                                Err(scan::ScanError::Busy) => {
+                                    vif::finish_scan();
+                                    4
+                                }
+                                Err(_) => {
+                                    vif::finish_scan();
+                                    2
+                                }
+                            }
+                        }
                     }
-                    Ok(Err(scan::ScanError::Busy)) => 4,
-                    _ => 2,
+                    Err(_) => 2,
                 };
                 status_response(status, output)
             }
@@ -435,20 +451,30 @@ fn dispatch_single_request(
             }
             Request::Join(request) => {
                 let status = match request {
-                    Ok(_) if scan.active_interface().is_some() => STATUS_FAILURE,
-                    Ok(join_request) => join::activate_sta(
+                    Ok(_) if vif::is_scanning() => STATUS_FAILURE,
+                    Ok(join_request) => join::validate_sta_join(
                         events,
-                        crypto,
-                        radio,
                         configuration.station_id(),
                         interface,
                         &join_request,
                     )
-                    .map(|_| {
-                        power_save.reset();
-                        beacons.join(join_request.beacon_interval);
+                    .and_then(|station_id| {
+                        ap.stop();
+                        join::activate_sta(
+                            events,
+                            crypto,
+                            radio,
+                            station_id,
+                            interface,
+                            &join_request,
+                        )
                     })
-                    .map(|()| 0)
+                    .map(|()| {
+                        power_save.reset();
+                        beacons.reset();
+                        beacons.join(join_request.beacon_interval);
+                        0
+                    })
                     .unwrap_or(STATUS_FAILURE),
                     Err(_) => STATUS_FAILURE,
                 };
@@ -527,7 +553,7 @@ fn dispatch_single_request(
             // implemented. A complete status word lets cw1200 fail the
             // command cleanly instead of proceeding on false assumptions.
             Request::Start(request) => {
-                let status = if scan.active_interface().is_some() {
+                let status = if vif::is_scanning() {
                     STATUS_FAILURE
                 } else {
                     request
@@ -545,7 +571,11 @@ fn dispatch_single_request(
                                 )
                                 .ok(),
                         })
-                        .map_or(STATUS_FAILURE, |()| 0)
+                        .map_or(STATUS_FAILURE, |()| {
+                            power_save.reset();
+                            beacons.reset();
+                            0
+                        })
                 };
                 status_response(status, output)
             }

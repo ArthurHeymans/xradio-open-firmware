@@ -258,10 +258,6 @@ impl StationPowerSave {
         };
     }
 
-    pub const fn receiver(&self) -> Receiver {
-        self.receiver
-    }
-
     /// Whether [`Self::doze_until`] may have an answer: cheap, for every
     /// pass.
     pub fn may_doze(&self) -> bool {

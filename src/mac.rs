@@ -56,7 +56,6 @@ impl Pas {
 
 pub(crate) const PAS_COUNT: usize = 3;
 
-/// Low-MAC state shared by the channel, JOIN and TX paths.
 /// Receiver power state tracked for the PHY/MAC handoff.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReceiverState {
@@ -65,6 +64,7 @@ pub(crate) enum ReceiverState {
     Receiving,
 }
 
+/// Low-MAC state shared by the channel, JOIN and TX paths.
 pub(crate) struct LowMac {
     pub(crate) pas: [Pas; PAS_COUNT],
     /// PHY/rate configuration bits (`cfg` of the airtime helpers).

@@ -11,18 +11,15 @@ pub enum JoinError {
     Channel,
 }
 
-/// Activate the minimal vendor STA-BSS state and program its operating channel.
-///
-/// JOIN must exclusively own channel, VIF/PAS, and MAC address-match state.
+/// Validate STA JOIN preconditions without tearing down existing radio/AP
+/// state. Returns the own MAC address needed by [`activate_sta`].
 #[cfg(target_arch = "arm")]
-pub fn activate_sta(
+pub fn validate_sta_join(
     engine: &crate::tx::TxEngine,
-    crypto: &mut crate::crypto::Crypto,
-    radio: &mut crate::radio::Radio,
     station_id: Option<[u8; 6]>,
     interface: crate::vif::Interface,
     request: &crate::wsm::JoinRequest<'_>,
-) -> Result<(), JoinError> {
+) -> Result<[u8; 6], JoinError> {
     if !request.supported_sta_shape() {
         return Err(JoinError::Unsupported);
     }
@@ -31,7 +28,21 @@ pub fn activate_sta(
     }
     let station_id = station_id.ok_or(JoinError::NotConfigured)?;
     crate::vif::join_gate(interface, request.channel_number).map_err(|_| JoinError::VifState)?;
+    Ok(station_id)
+}
 
+/// Activate the minimal vendor STA-BSS state and program its operating channel.
+///
+/// JOIN must exclusively own channel, VIF/PAS, and MAC address-match state.
+#[cfg(target_arch = "arm")]
+pub fn activate_sta(
+    engine: &crate::tx::TxEngine,
+    crypto: &mut crate::crypto::Crypto,
+    radio: &mut crate::radio::Radio,
+    station_id: [u8; 6],
+    interface: crate::vif::Interface,
+    request: &crate::wsm::JoinRequest<'_>,
+) -> Result<(), JoinError> {
     engine.ba.reset();
     radio.reset_block_ack(crypto);
     crate::vif::teardown(interface);
@@ -143,6 +154,9 @@ pub fn return_from_scan(interface: u8) -> bool {
     let Some(state) = crate::vif::snapshot(interface) else {
         return false;
     };
+    if !state.phase.is_operating() {
+        return false;
+    }
     crate::mac::low_mac().pas(2_usize).activity.set(0);
     let bssid = (state.phase.role() != Some(crate::vif::Role::AccessPoint)).then_some(state.bssid);
     program_joined_mac(interface, bssid)
