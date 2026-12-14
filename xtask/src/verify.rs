@@ -1,4 +1,4 @@
-//! `cargo xtask verify`: the checks a change has to pass, run as CI runs them.
+//! `cargo xtask verify`: the checks a change has to pass, at the tiers CI runs.
 use anyhow::{Context, Result, ensure};
 use std::{path::Path, process::Command};
 
@@ -6,7 +6,7 @@ use std::{path::Path, process::Command};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tier {
     /// Formatting, Clippy for host and ARM, tests, the generated register
-    /// pages and the stack check.
+    /// pages, the stack check and the images. This is the `xr819` CI job.
     Fast,
     /// `Fast`, then Kani's proofs and Miri over the host tests.
     Full,
@@ -45,8 +45,8 @@ const FAST: &[&[&str]] = &[
         "-D",
         "warnings",
     ],
-    // The ARM-only code: MMIO, the HIF rings, the download loader and both
-    // executables.
+    // The ARM-only code. The two executables target different ARM ISAs, so
+    // each is checked on its real target.
     &[
         "clippy",
         "--locked",
@@ -55,9 +55,26 @@ const FAST: &[&[&str]] = &[
         "--features",
         "xr819",
         "--lib",
-        "--bins",
+        "--bin",
+        "hif-startup",
         "--target",
         "thumbv5te-none-eabi",
+        "-Zbuild-std=core",
+        "--",
+        "-D",
+        "warnings",
+    ],
+    &[
+        "clippy",
+        "--locked",
+        "-p",
+        "xr819-firmware",
+        "--features",
+        "xr819",
+        "--bin",
+        "download-boot-sectioned",
+        "--target",
+        "armv5te-none-eabi",
         "-Zbuild-std=core",
         "--",
         "-D",
@@ -97,7 +114,12 @@ pub fn miri(root: &Path) -> Result<()> {
     )
 }
 
-pub fn run(root: &Path, tier: Tier, stack_check: impl FnOnce() -> Result<()>) -> Result<()> {
+pub fn run(
+    root: &Path,
+    tier: Tier,
+    stack_check: impl FnOnce() -> Result<()>,
+    images: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     for args in FAST {
         cargo(root, args)?;
     }
@@ -105,6 +127,8 @@ pub fn run(root: &Path, tier: Tier, stack_check: impl FnOnce() -> Result<()>) ->
     crate::docs::generate(root)?;
     println!("==> cargo xtask check");
     stack_check()?;
+    println!("==> cargo xtask image");
+    images()?;
     if tier == Tier::Full {
         kani(root)?;
         miri(root)?;

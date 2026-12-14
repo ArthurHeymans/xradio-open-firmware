@@ -975,34 +975,6 @@ pub fn encode_read_mib_data_response(
     Ok(len)
 }
 
-/// Finish a response whose data bytes already occupy `output[12..12 + data_len]`.
-///
-/// This avoids a second large buffer for paginated target diagnostics while
-/// retaining the ordinary read-MIB wire layout.
-#[cfg(test)]
-pub fn encode_read_mib_data_response_in_place(
-    status: u32,
-    mib_id: u16,
-    data_len: usize,
-    output: &mut [u8],
-) -> Result<usize, Error> {
-    let Some(len) = (HEADER_LEN + 8).checked_add(data_len) else {
-        return Err(Error::OutputTooSmall);
-    };
-    if len > u16::MAX as usize || output.len() < len {
-        return Err(Error::OutputTooSmall);
-    }
-    Header {
-        len: len as u16,
-        id: READ_MIB_RESP_ID,
-    }
-    .encode(output)?;
-    write_u32(output, HEADER_LEN, status);
-    write_u16(output, HEADER_LEN + 4, mib_id);
-    write_u16(output, HEADER_LEN + 6, data_len as u16);
-    Ok(len)
-}
-
 pub fn encode_read_mib_response(
     status: u32,
     mib_id: u16,
@@ -1528,21 +1500,6 @@ mod tests {
     }
 
     #[test]
-    fn in_place_read_mib_response_preserves_existing_data() {
-        let mut output = [0xaa; 20];
-        output[12..20].copy_from_slice(b"snapshot");
-        assert_eq!(
-            encode_read_mib_data_response_in_place(0, 0xff00, 8, &mut output).unwrap(),
-            20
-        );
-        assert_eq!(Header::parse(&output).unwrap().base_id(), READ_MIB_RESP_ID);
-        assert_eq!(read_u32(&output, 4).unwrap(), 0);
-        assert_eq!(read_u16(&output, 8).unwrap(), 0xff00);
-        assert_eq!(read_u16(&output, 10).unwrap(), 8);
-        assert_eq!(&output[12..20], b"snapshot");
-    }
-
-    #[test]
     fn xr819_multi_tx_confirm_prefixes_count_and_packs_entries() {
         let mut output = [0xaa_u8; 72];
         assert_eq!(
@@ -1619,10 +1576,6 @@ mod tests {
         let mut output = std::vec![0_u8; data.len() + 12];
         assert_eq!(
             encode_read_mib_data_response(0, 0xff00, &data, &mut output),
-            Err(Error::OutputTooSmall)
-        );
-        assert_eq!(
-            encode_read_mib_data_response_in_place(0, 0xff00, data.len(), &mut output),
             Err(Error::OutputTooSmall)
         );
     }

@@ -170,34 +170,15 @@ xr819_exception_common:
     "#
 );
 
-#[unsafe(no_mangle)]
-#[used]
-static STARTUP_DEBUG_STAGE: u32 = u32::MAX;
-
-fn debug_stop(stage: u32, marker: u32) {
-    let selected = unsafe { (&raw const STARTUP_DEBUG_STAGE).read_volatile() };
-    if selected == stage {
-        let _ = marker;
-        loop {
-            core::hint::spin_loop();
-        }
-    }
-}
-
 /// Runs in SYS mode on the SYS stack, after aarch32-rt zeroed .bss.
 #[entry]
 fn main() -> ! {
     initialize_runtime_state();
 
-    debug_stop(0, 0x5354_4700);
     prepare_main_control();
-    debug_stop(1, 0x5354_4701);
     prepare_memory_and_interrupts();
-    debug_stop(2, 0x5354_4702);
     prepare_high_platform_support();
-    debug_stop(3, 0x5354_4703);
     prepare_dma_and_clocks();
-    debug_stop(4, 0x5354_4704);
 
     if !try_activate_hif(1_000_000) {
         loop {
@@ -205,7 +186,6 @@ fn main() -> ! {
         }
     }
 
-    debug_stop(5, 0x5354_4705);
     register_post_activation_interrupts();
     let crypto = unsafe { CRYPTO.take() };
     // SAFETY: HIF input buffer 0 carries nothing before the transport starts.
@@ -218,7 +198,6 @@ fn main() -> ! {
     let transport =
         unsafe { TRANSPORT.init_with(|| Transport::initialize(hif_ring_state, hif_queues)) };
     let tx_engine = unsafe { TX_ENGINE.take() };
-    debug_stop(6, 0x5354_4706);
 
     // Vendor 0x9ac calls packet-DMA initialization immediately after 0x94c.
     prepare_packet_dma();
@@ -229,7 +208,6 @@ fn main() -> ! {
     let radio = unsafe { RADIO.take() };
     radio.initialize();
     register_packet_dma_interrupts();
-    debug_stop(8, 0x5354_4708);
 
     // Vendor 0x16d24 performs the complete 0x16ac6 software and hardware
     // setup before setting MAC control bit 11. Policy remains inactive until a
@@ -246,7 +224,6 @@ fn main() -> ! {
     }
     // Vendor `0xc80` is the final hardware-visible step before `0x158fc`.
     enable_packet_controller();
-    debug_stop(9, 0x5354_4709);
 
     let startup_label: &[u8] = b"XR819 open Rust native";
 

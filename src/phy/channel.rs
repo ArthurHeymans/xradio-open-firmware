@@ -488,13 +488,7 @@ pub fn program_channel_pll(channel: u16) -> Result<PllDivider, ChannelPllError> 
     };
     self::state().frequency_khz.set(frequency_khz);
     let reference = self::state().reference_khz.get();
-    let correction = i32::from(0i16);
-    let correction = i64::from(reference)
-        .wrapping_mul(i64::from(correction))
-        .wrapping_div(1000);
-    let divisor = i64::from(reference)
-        .wrapping_mul(1000)
-        .wrapping_add(correction);
+    let divisor = i64::from(reference).wrapping_mul(1000);
     if divisor <= 0 || divisor > i64::from(u32::MAX) {
         return Err(ChannelPllError::InvalidReference);
     }
@@ -920,17 +914,6 @@ pub fn prepare_channel_calibration_cache() -> ChannelCalibrationRequirement {
     ChannelCalibrationRequirement::RunCalibration
 }
 
-/// Record the channel associated with a newly valid profile cache.
-///
-/// The vendor channel state must be initialized.
-pub fn record_calibrated_channel(_channel: u16) {
-    match self::state().profile.get() {
-        0 if self::state().profile0_ready.get() == 1 => (),
-        1 if self::state().profile1_ready.get() == 1 => (),
-        _ => {}
-    }
-}
-
 pub(super) fn run_mode_calibration(
     calibration_max_polls: u32,
 ) -> Result<(), IqCalibrationHardwareError> {
@@ -1031,7 +1014,6 @@ pub(super) fn begin_channel_transition(
         && prepare_channel_calibration_cache() == ChannelCalibrationRequirement::RunCalibration
     {
         run_mode_calibration(calibration_max_polls).map_err(ChannelTransitionError::Calibration)?;
-        record_calibrated_channel(channel);
         calibration_ran = true;
     }
 

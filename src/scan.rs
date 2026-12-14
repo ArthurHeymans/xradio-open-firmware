@@ -124,7 +124,6 @@ pub struct Scan {
     probe_phase: ActiveProbePhase,
     probe_round: u8,
     probe_ssid_index: u8,
-    probe_last_status: u16,
     /// Probes left on the current channel: the request's probes times its
     /// SSIDs, as the vendor counts them, at most [`PROBES_PER_CHANNEL`].
     probe_publication_budget: u8,
@@ -166,7 +165,6 @@ impl Scan {
             probe_phase: ActiveProbePhase::Disabled,
             probe_round: 0,
             probe_ssid_index: 0,
-            probe_last_status: 0,
             probe_publication_budget: 4,
         }
     }
@@ -218,30 +216,14 @@ impl Scan {
         self.band = request.band;
         self.scan_type = request.scan_type;
         self.flags = request.flags;
-        // Active builds retain the host's requested dwell. The no-default-features
-        // image remains the conservative passive rollback.
-        let passive_fallback = false;
         self.num_probes = request.num_probes;
         self.probe_delay = request.probe_delay;
         self.num_channels = request.num_channels;
         for (index, slot) in self.channels.iter_mut().enumerate().take(num_channels) {
-            let mut channel: RetainedScanChannel = request
+            *slot = request
                 .channel(index)
                 .map(Into::into)
                 .map_err(|_| ScanError::InvalidRecord)?;
-            if passive_fallback {
-                if request.num_channels == 1 {
-                    // Two beacon intervals compensate for absent probe responses.
-                    channel.min_channel_time = channel.min_channel_time.max(220);
-                    channel.max_channel_time = channel.max_channel_time.max(250);
-                } else {
-                    // Keep multi-channel batches below the driver's scan-command
-                    // timeout until active probe TX is available.
-                    channel.min_channel_time = channel.min_channel_time.max(110);
-                    channel.max_channel_time = channel.max_channel_time.max(120);
-                }
-            }
-            *slot = channel;
         }
 
         self.num_ssids = request.num_ssids;
@@ -270,7 +252,6 @@ impl Scan {
             };
         self.probe_round = 0;
         self.probe_ssid_index = 0;
-        self.probe_last_status = 0;
         self.phase = ScanPhase::Channels;
         Ok(())
     }
@@ -593,7 +574,7 @@ impl Scan {
             return false;
         }
 
-        self.probe_last_status = status;
+        let _ = status;
         self.probe_publication_budget = self.probe_publication_budget.saturating_sub(1);
         let ssid_count = self.num_ssids.max(1);
         self.probe_ssid_index = self.probe_ssid_index.wrapping_add(1);

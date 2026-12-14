@@ -308,13 +308,6 @@ fn rf_init_stage_a_mode0() {
         write_u32(0x0ac8_005c, 0x6a25_5800);
         write_u32(0x0ac8_00e8, 0x10c);
     }
-    let override_value = 0u8; // vendor RF override byte, never set
-    if override_value != 0 {
-        write_u32(
-            0x0ac8_005c,
-            reg_read(0x0ac8_005c) & !0x7f | u32::from(override_value & 0x7f),
-        );
-    }
     write_u32(BASE - 0xac, 0x0027_0047);
     write_u32(BASE - 0x54, 0);
     write_u32(BASE - 0x40, 0x0002_0006);

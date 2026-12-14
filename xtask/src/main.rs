@@ -84,9 +84,12 @@ fn main() -> Result<()> {
     );
     let check = || stack::check(&runtime_elf(root, &target)?);
     match args[..] {
-        ["verify", ref tier @ ..] if tier.len() <= 1 => {
-            verify::run(root, verify::Tier::parse(tier.first().copied())?, check)
-        }
+        ["verify", ref tier @ ..] if tier.len() <= 1 => verify::run(
+            root,
+            verify::Tier::parse(tier.first().copied())?,
+            check,
+            || image(root, &target, &target.join("images")),
+        ),
         ["check"] => check(),
         ["image"] => image(root, &target, &target.join("images")),
         ["image", out] => image(root, &target, Path::new(out)),
