@@ -11,13 +11,36 @@ use core::cell::Cell;
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SlotState {
+    Reserved,
+    Published,
+    Started,
+    Transmitted,
+    RetryOwned,
+    StatusSeen,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PipeState {
+    Idle,
+    Armed,
+}
+
+impl PipeState {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Armed => 1,
+        }
+    }
+}
+
 /// One command slot of a pipe.
 pub(crate) struct Slot {
     /// Response class the MAC reports for the frame (`0xff`: no response).
     pub(crate) expected_status: Cell<u8>,
-    /// 0 reserved, 1 published, 2 started, 3 transmitted, 4 retry-owned,
-    /// 5 status seen.
-    pub(crate) state: Cell<u8>,
+    pub(crate) state: Cell<SlotState>,
     /// Airtime word pushed into the ring's duration FIFO at publication.
     pub(crate) duration: Cell<u32>,
     /// Context that owns the slot.
@@ -32,7 +55,7 @@ impl Slot {
     pub(crate) const fn new() -> Self {
         Self {
             expected_status: Cell::new(0),
-            state: Cell::new(0),
+            state: Cell::new(SlotState::Reserved),
             duration: Cell::new(0),
             frame: Cell::new(None),
             prefix: Cell::new(None),
@@ -50,7 +73,7 @@ impl Slot {
             prefix: self.prefix.get(),
         };
         self.expected_status.set(frame_kind);
-        self.state.set(0);
+        self.state.set(SlotState::Reserved);
         self.frame.set(Some(context));
         self.prefix.set(None);
         image
@@ -69,7 +92,7 @@ impl Slot {
 #[derive(Clone, Copy)]
 pub(crate) struct SlotImage {
     expected_status: u8,
-    state: u8,
+    state: SlotState,
     frame: Option<ContextId>,
     prefix: Option<Protection>,
 }
@@ -90,10 +113,7 @@ pub(crate) struct Pipe {
     pub(crate) last: Cell<u8>,
     /// Slot the MAC is working on.
     pub(crate) current: Cell<u8>,
-    /// 0 idle, 1 armed.
-    pub(crate) state: Cell<u8>,
-    /// Bit 0: programmed by the scheduler (supervised by the watchdog).
-    pub(crate) control: Cell<u8>,
+    pub(crate) state: Cell<PipeState>,
     /// Signed countdown of watchdog ticks before recovery.
     pub(crate) watchdog: Cell<u8>,
     /// Hardware ring registers, 0 before `reset`.
@@ -110,8 +130,7 @@ impl Pipe {
             producer: Cell::new(0),
             last: Cell::new(0),
             current: Cell::new(0),
-            state: Cell::new(0),
-            control: Cell::new(0),
+            state: Cell::new(PipeState::Idle),
             watchdog: Cell::new(0),
             ring: Cell::new(0),
             progress_at: Cell::new(0),
@@ -154,8 +173,7 @@ impl Pipe {
     }
 
     pub(crate) fn disarm(&self) {
-        self.state.set(0);
-        self.control.set(0);
+        self.state.set(PipeState::Idle);
         self.watchdog.set(PIPE_WATCHDOG_RELOAD);
     }
 }
@@ -167,8 +185,6 @@ pub(crate) struct Pipes {
     /// Pipe and slot last published as current, for the fatal postmortem.
     pub(crate) current_pipe: Cell<u8>,
     pub(crate) current_slot: Cell<u8>,
-    /// Set while a retry owns a slot; ordinary status is suppressed then.
-    pub(crate) busy: Cell<bool>,
     /// Frames on hardware across all pipes.
     pub(crate) active_tx: Cell<u8>,
 }
@@ -180,7 +196,6 @@ impl Pipes {
             latched: Cell::new(0),
             current_pipe: Cell::new(0),
             current_slot: Cell::new(0),
-            busy: Cell::new(false),
             active_tx: Cell::new(0),
         }
     }
@@ -201,15 +216,35 @@ impl Pipes {
         record.producer.set(hardware_slot);
         record.last.set(hardware_slot);
         record.current.set(hardware_slot);
-        record.state.set(0);
+        record.state.set(PipeState::Idle);
         record.ring.set(ring);
     }
 
     /// Startup: clear the scheduler and watchdog state of every pipe.
     pub(crate) fn reset_control(&self) {
         for pipe in &self.pipes {
-            pipe.control.set(0);
+            pipe.state.set(PipeState::Idle);
             pipe.watchdog.set(PIPE_WATCHDOG_RELOAD);
+        }
+    }
+
+    /// A retry owns a slot until it completes or gives up.
+    pub(crate) fn busy(&self) -> bool {
+        self.pipes.iter().any(|pipe| {
+            pipe.slots
+                .iter()
+                .any(|slot| slot.state.get() == SlotState::RetryOwned)
+        })
+    }
+
+    /// End any retry ownership without changing which slot completed.
+    pub(crate) fn clear_retry_ownership(&self) {
+        for pipe in &self.pipes {
+            for slot in &pipe.slots {
+                if slot.state.get() == SlotState::RetryOwned {
+                    slot.state.set(SlotState::StatusSeen);
+                }
+            }
         }
     }
 }
@@ -497,7 +532,7 @@ pub(crate) fn execute_mac_pipe_service<M: Hw>(
 pub struct OrdinaryTxPipeStatusInput {
     pub pipe_active: bool,
     pub expected_status: u8,
-    pub slot_state: u8,
+    pub slot_state: SlotState,
     pub global_busy: bool,
     pub pipe_current: u8,
     pub pipe_last: u8,
@@ -527,7 +562,10 @@ pub fn plan_ordinary_tx_pipe_status(
     input: OrdinaryTxPipeStatusInput,
     status: u8,
 ) -> OrdinaryTxPipeStatusPlan {
-    if !input.pipe_active || input.expected_status != status || input.slot_state != 3 {
+    if !input.pipe_active
+        || input.expected_status != status
+        || input.slot_state != SlotState::Transmitted
+    {
         return OrdinaryTxPipeStatusPlan::Ineligible;
     }
     if input.global_busy {
@@ -564,7 +602,7 @@ pub fn unfinished_slots(current: u8, last: u8) -> impl Iterator<Item = u8> {
 pub(crate) fn stop_pipe_ring<M: Hw>(mmio: &mut M, pipes: &Pipes, pipe: u8) -> Option<u8> {
     let record = pipes.pipe(pipe);
     let ring = record.hardware_ring(pipe)?;
-    let next = if record.state.get() == 1 {
+    let next = if record.state.get() == PipeState::Armed {
         record.last.get().wrapping_add(1)
     } else {
         record.producer.get()
@@ -598,9 +636,9 @@ fn retire_stuck_batch(pipe: u8, next_head: u8) {
     let record = pipes.pipe(pipe);
     for slot in unfinished_slots(record.current.get(), record.last.get()) {
         // A retry owned the slot and holds every pipe's ordinary status
-        // back (`busy`) until a TX success it may never see now.
-        if record.slot(slot).state.get() == 4 {
-            pipes.busy.set(false);
+        // back until a TX success it may never see now.
+        if record.slot(slot).state.get() == SlotState::RetryOwned {
+            record.slot(slot).state.set(SlotState::StatusSeen);
         }
         if record.slot(slot).frame.get().is_some() {
             let Some(live) = LiveTxSlot::new(pipes, pipe, slot) else {
@@ -637,10 +675,10 @@ pub fn service_response_timeouts(now: u32) -> u32 {
     for index in 0..4_u8 {
         let pipe = pipes.pipe(index);
         let slot = pipe.current_slot();
-        if pipe.state.get() != 1 || pipe.control.get() & 1 == 0 || slot.frame.get().is_none() {
+        if pipe.state.get() != PipeState::Armed || slot.frame.get().is_none() {
             continue;
         }
-        let unanswered = slot.state.get() == 3
+        let unanswered = slot.state.get() == SlotState::Transmitted
             && now.wrapping_sub(slot.transmitted_at.get()) >= RESPONSE_WAIT_US;
         let stalled = now.wrapping_sub(pipe.progress_at.get()) >= PROGRESS_WAIT_US;
         if !unanswered && !stalled {
@@ -660,11 +698,8 @@ fn recover_pipe(pipes: &Pipes, index: u8) {
         crate::halt_always!();
     };
     retire_stuck_batch(index, next_head);
-    // Vendor `txp_fn_4155` clears the programmed/abort bits and reloads the
-    // counter after a recovery pass.
-    let pipe = pipes.pipe(index);
-    pipe.control.set(pipe.control.get() & 0xf6);
-    pipe.watchdog.set(PIPE_WATCHDOG_RELOAD);
+    // Vendor `txp_fn_4155` reloads the counter after a recovery pass.
+    pipes.pipe(index).watchdog.set(PIPE_WATCHDOG_RELOAD);
 }
 
 /// One pipe's watchdog decision, from vendor `FUN_00003bac` (the 200 ms timer
@@ -692,8 +727,8 @@ pub enum PipeWatchdogAction {
 /// pipe whose completion never arrives would stay armed forever: retirement
 /// only runs from a delivered status, and the MAC stops delivering statuses
 /// for a wedged pipe.
-pub const fn plan_pipe_watchdog(programmed: bool, armed: bool, counter: i8) -> PipeWatchdogAction {
-    if !programmed || !armed {
+pub const fn plan_pipe_watchdog(armed: bool, counter: i8) -> PipeWatchdogAction {
+    if !armed {
         return PipeWatchdogAction::Idle;
     }
     if counter > 2 {
@@ -721,7 +756,7 @@ pub fn service_pipe_watchdog_tick() {
     for index in 0..4_u8 {
         let pipe = pipes.pipe(index);
         let counter = pipe.watchdog.get() as i8;
-        match plan_pipe_watchdog(pipe.control.get() & 1 != 0, pipe.state.get() == 1, counter) {
+        match plan_pipe_watchdog(pipe.state.get() == PipeState::Armed, counter) {
             PipeWatchdogAction::Idle => (),
             PipeWatchdogAction::Tick => {
                 pipe.watchdog.set(counter.wrapping_sub(1) as u8);
@@ -969,10 +1004,9 @@ pub(crate) fn execute_single_probe_publication<M: Hw>(
     pipes.active_tx.set(pipes.active_tx.get().wrapping_add(1));
     // Vendor's publish loop body: mark the slot published and push its duration
     // into the ring, once per slot from producer to `last`.
-    slot.state.set(1);
+    slot.state.set(SlotState::Published);
     mmio.write(ring.duration_fifo(), slot.duration.get());
-    pipe.state.set(1);
-    pipe.control.set(pipe.control.get() | 1);
+    pipe.state.set(PipeState::Armed);
     pipe.watchdog.set(PIPE_WATCHDOG_RELOAD);
     pipe.progressed();
     crate::cpu::drain_write_buffer();
@@ -1003,7 +1037,7 @@ pub(crate) fn finalize_staged_pipe<M: Hw>(
     loop {
         let slot = pipe.slot(slot_index);
         pipes.active_tx.set(pipes.active_tx.get().wrapping_add(1));
-        slot.state.set(1);
+        slot.state.set(SlotState::Published);
         mmio.write(ring.duration_fifo(), slot.duration.get());
         if slot_index == last_slot {
             break;
@@ -1011,8 +1045,7 @@ pub(crate) fn finalize_staged_pipe<M: Hw>(
         slot_index = slot_index.wrapping_add(1) & 3;
     }
 
-    pipe.state.set(1);
-    pipe.control.set(pipe.control.get() | 1);
+    pipe.state.set(PipeState::Armed);
     pipe.watchdog.set(PIPE_WATCHDOG_RELOAD);
     pipe.progressed();
     crate::cpu::drain_write_buffer();

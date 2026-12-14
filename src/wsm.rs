@@ -1350,6 +1350,8 @@ pub(crate) fn receive_indication_header_words(
     ReceiveIndicationHeaderWire::new(if_id, len, 0, channel, rate, rcpi, flags).words()
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn encode_receive_indication(
     if_id: u8,
     status: u32,

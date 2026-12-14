@@ -981,7 +981,7 @@ pub(super) fn begin_channel_transition(
     if !same_mode_channel {
         // First channel-switch path `thunk_16c92`: initialize the detector and
         // expanded AGC table before the requested channel operation.
-        if crate::mac::low_mac().receive_state.get() != 4 {
+        if crate::mac::low_mac().receive_state.get() != crate::mac::ReceiverState::Receiving {
             apply_first_channel_detector_state();
         }
         // `phy_cal_advance_stage` (0x16bfa) reapplies these four initialized
@@ -1053,18 +1053,113 @@ pub(super) fn finish_channel_transition(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TransitionState {
+    Idle,
+    Settling {
+        deadline: u32,
+        result: ChannelTransitionResult,
+        calibration_max_polls: u32,
+    },
+    AlreadyOnChannel {
+        result: ChannelTransitionResult,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChannelTransitionScheduler {
-    pub(super) state: u8,
-    pub(super) deadline: u32,
-    pub(super) result: ChannelTransitionResult,
-    pub(super) calibration_max_polls: u32,
+    pub(super) state: TransitionState,
 }
 
 impl ChannelTransitionScheduler {
     pub const fn new() -> Self {
         Self {
-            state: 0,
-            deadline: 0,
+            state: TransitionState::Idle,
+        }
+    }
+
+    pub const fn is_idle(&self) -> bool {
+        matches!(self.state, TransitionState::Idle)
+    }
+
+    /// Starts the hardware-producing phase and arms the vendor 120-tick settle
+    /// phase. This is cooperative rather than a Rust `Future`: no executor,
+    /// allocation, or wake infrastructure is required.
+    pub fn start(
+        &mut self,
+        channel: u16,
+        calibration_max_polls: u32,
+    ) -> Result<(), ChannelTransitionError> {
+        if !self.is_idle() {
+            return Err(ChannelTransitionError::InvalidTiming);
+        }
+        // Vendor `mac_set_channel` returns immediately when the requested MAC
+        // channel is already active. Preserve RX/FIFO state instead of cycling
+        // the analogue front end for every repeated single-channel scan.
+        if crate::mac::low_mac().current_channel.get() == channel
+            && crate::mac::low_mac().receive_state.get() == crate::mac::ReceiverState::Receiving
+            && self::state().phase.get() == 2
+        {
+            let (integer, fractional) = cached_pll_divider();
+            let result = ChannelTransitionResult {
+                divider: PllDivider {
+                    integer,
+                    fractional,
+                    register: integer.wrapping_shl(21) | fractional,
+                },
+                timing: 0,
+                temperature: TemperatureMeasurement {
+                    value: 0,
+                    accepted: false,
+                },
+                calibration_ran: false,
+                threshold: 0,
+                first_tx_power: 0,
+                second_tx_power: 0,
+                frequency_offset: 0,
+            };
+            self.state = TransitionState::AlreadyOnChannel { result };
+            return Ok(());
+        }
+        let result = begin_channel_transition(channel, calibration_max_polls)?;
+        let deadline = crate::platform::timer_now().wrapping_add(0x78);
+        self.state = TransitionState::Settling {
+            deadline,
+            result,
+            calibration_max_polls,
+        };
+        Ok(())
+    }
+
+    /// Advances the timer-driven phase and returns the completed transition.
+    pub fn service(
+        &mut self,
+        now: u32,
+    ) -> Result<Option<ChannelTransitionResult>, ChannelTransitionError> {
+        match self.state {
+            TransitionState::AlreadyOnChannel { result } => {
+                self.state = TransitionState::Idle;
+                Ok(Some(result))
+            }
+            TransitionState::Idle => Ok(None),
+            TransitionState::Settling {
+                deadline,
+                result,
+                calibration_max_polls,
+            } => {
+                if (now.wrapping_sub(deadline) as i32) < 0 {
+                    return Ok(None);
+                }
+                finish_channel_transition(calibration_max_polls)?;
+                self.state = TransitionState::Idle;
+                Ok(Some(result))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin_settling_for_test(&mut self, deadline: u32) {
+        self.state = TransitionState::Settling {
+            deadline,
             result: ChannelTransitionResult {
                 divider: PllDivider {
                     integer: 0,
@@ -1083,77 +1178,7 @@ impl ChannelTransitionScheduler {
                 frequency_offset: 0,
             },
             calibration_max_polls: 0,
-        }
-    }
-
-    pub fn is_idle(&self) -> bool {
-        self.state == 0
-    }
-
-    /// Starts the hardware-producing phase and arms the vendor 120-tick settle
-    /// phase. This is cooperative rather than a Rust `Future`: no executor,
-    /// allocation, or wake infrastructure is required.
-    pub fn start(
-        &mut self,
-        channel: u16,
-        calibration_max_polls: u32,
-    ) -> Result<(), ChannelTransitionError> {
-        if !self.is_idle() {
-            return Err(ChannelTransitionError::InvalidTiming);
-        }
-        // Vendor `mac_set_channel` returns immediately when the requested MAC
-        // channel is already active. Preserve RX/FIFO state instead of cycling
-        // the analogue front end for every repeated single-channel scan.
-        if crate::mac::low_mac().current_channel.get() == channel
-            && crate::mac::low_mac().receive_state.get() == 4
-            && self::state().phase.get() == 2
-        {
-            let (integer, fractional) = cached_pll_divider();
-            self.result.divider = PllDivider {
-                integer,
-                fractional,
-                register: integer.wrapping_shl(21) | fractional,
-            };
-            self.result.calibration_ran = false;
-            self.calibration_max_polls = calibration_max_polls;
-            self.state = 3;
-            return Ok(());
-        }
-        let result = begin_channel_transition(channel, calibration_max_polls)?;
-        self.calibration_max_polls = calibration_max_polls;
-        self.result = result;
-        self.state = 1;
-        Ok(())
-    }
-
-    /// Starts the 120-tick interval after the hardware-producing phase has
-    /// returned, matching the placement of `fw_read_timer()` in vendor
-    /// `phy_cal_run_step_timed`.
-    pub fn arm_settle(&mut self, now: u32) {
-        if self.state == 1 {
-            self.deadline = now.wrapping_add(0x78);
-            self.state = 2;
-        }
-    }
-
-    /// Advances the timer-driven phase and returns the completed transition.
-    pub fn service(
-        &mut self,
-        now: u32,
-    ) -> Result<Option<ChannelTransitionResult>, ChannelTransitionError> {
-        if self.state == 3 {
-            self.state = 0;
-            return Ok(Some(self.result));
-        }
-        if self.state != 2 {
-            return Ok(None);
-        }
-        if (now.wrapping_sub(self.deadline) as i32) < 0 {
-            return Ok(None);
-        }
-        finish_channel_transition(self.calibration_max_polls)?;
-        self.state = 0;
-        Ok(Some(self.result))
+        };
     }
 }
 

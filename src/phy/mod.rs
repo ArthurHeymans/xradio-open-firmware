@@ -511,7 +511,9 @@ pub fn doze_receiver() -> bool {
         set_packet_receive_enabled(true, 0);
         return false;
     }
-    crate::mac::low_mac().receive_state.set(3);
+    crate::mac::low_mac()
+        .receive_state
+        .set(crate::mac::ReceiverState::Dozing);
     crate::tx::stop_phy_operation_7();
     start_scan_stop_calibration_state();
     // The PHY must come back through RF initialization, not the
@@ -535,10 +537,12 @@ fn set_packet_receive_enabled(enabled: bool, max_polls: u32) -> bool {
     if enabled {
         control.modify(ENABLE::SET);
         let low_mac = crate::mac::low_mac();
-        low_mac.receive_gate.set(low_mac.receive_gate.get() & !1);
+        low_mac.receive_gate.set(false);
         // Tail of `phy_resume_state4` (`0x2864`). The TX scheduler call is
         // intentionally omitted until its queues are implemented.
-        low_mac.receive_state.set(4);
+        low_mac
+            .receive_state
+            .set(crate::mac::ReceiverState::Receiving);
         true
     } else {
         control.modify(ENABLE::CLEAR);
@@ -551,7 +555,7 @@ fn set_packet_receive_enabled(enabled: bool, max_polls: u32) -> bool {
             core::hint::spin_loop();
         }
         let low_mac = crate::mac::low_mac();
-        low_mac.receive_gate.set(low_mac.receive_gate.get() | 1);
+        low_mac.receive_gate.set(true);
         true
     }
 }
@@ -566,9 +570,6 @@ fn set_packet_receive_enabled(enabled: bool, max_polls: u32) -> bool {
 pub fn advance_awake_station_tx() -> bool {
     self::state().phase.set(0);
     let state = crate::mac::low_mac().receive_state.get();
-    if state == 1 {
-        return false;
-    }
     let retained_state = self::state().retained_state.get();
     // Vendor `phy_state_advance` never writes `0x040099a9`; it only reads
     // it to decide whether to run the reprogram tail. A hardware capture of
@@ -578,7 +579,7 @@ pub fn advance_awake_station_tx() -> bool {
     if retained_state != 0 {
         crate::mac::reprogram_after_channel();
     }
-    state != 3 || set_packet_receive_enabled(true, 100_000)
+    state != crate::mac::ReceiverState::Dozing || set_packet_receive_enabled(true, 100_000)
 }
 
 /// Exact `phy_cal_step_start` used by `mac_radio_stop` after command 7 has
@@ -607,7 +608,7 @@ pub fn scan_stop_rx_hardware_drained() -> bool {
         .is_set(crate::platform::RxDmaControl::ACTIVE);
     if drained {
         let low_mac = crate::mac::low_mac();
-        low_mac.receive_gate.set(low_mac.receive_gate.get() | 1);
+        low_mac.receive_gate.set(true);
     }
     drained
 }

@@ -101,7 +101,7 @@ pub fn publish_aggregate(
         return Err(ProbeBuildError::UnsupportedPublicationShape);
     }
     let pipe_record = pipes().pipe(pipe);
-    if pipe_record.hardware_ring(pipe).is_none() || pipe_record.state.get() != 0 {
+    if pipe_record.hardware_ring(pipe).is_none() || pipe_record.state.get() != PipeState::Idle {
         return Err(ProbeBuildError::PipeStateUnavailable);
     }
     let slot = pipe_record.producer.get() & 3;

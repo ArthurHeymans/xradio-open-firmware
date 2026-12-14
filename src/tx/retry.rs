@@ -95,11 +95,11 @@ pub(crate) fn resolve_head_retry_step(
 /// TX-success marker reset gate (`0x9d06..0x9d2c`): active pipe, slot retry
 /// rate `0xff` and PAS bit 15 clear.
 pub(crate) const fn success_marker_resets_backoff(
-    pipe_state: u8,
+    pipe_state: PipeState,
     retry_rate: u8,
     control_bits: u32,
 ) -> bool {
-    pipe_state == 1 && retry_rate == 0xff && control_bits & (1 << 15) == 0
+    matches!(pipe_state, PipeState::Armed) && retry_rate == 0xff && control_bits & (1 << 15) == 0
 }
 
 /// Re-arm one non-aggregate frame after a retry event (`0x97de..0x9a2e`):
@@ -245,7 +245,7 @@ fn give_up_protected_pair(live: LiveTxSlot, pending_mask: u32) {
     pipe.apply_cursor(OrdinaryTxPipeCursorPlan::Recycle {
         next_head: (pipe.last.get() + 1) & 3,
     });
-    pipes.busy.set(false);
+    pipes.clear_retry_ownership();
     Mmio.write(
         PIPE_IRQ_PENDING,
         0_u32.wrapping_sub(pending_mask.wrapping_add(0x10)),
@@ -268,18 +268,17 @@ pub(crate) fn service_tx_retry(backend: &mut SingleProbeMacBackend, owned_mask: 
     let current = pipe.current.get();
     let slot = pipe.slot(current);
 
-    if slot.state.get() != 3 {
+    if slot.state.get() != SlotState::Transmitted {
         return;
     }
     let Some(ring) = pipe.hardware_ring(pipe_index) else {
         terminal_probe_backend_fault(pipe_index);
     };
     // Vendor ownership transition: started -> retry-owned, then globally busy.
-    slot.state.set(4);
-    pipes.busy.set(true);
+    slot.state.set(SlotState::RetryOwned);
 
-    if pipe.state.get() != 1 {
-        pipes.busy.set(false);
+    if pipe.state.get() != PipeState::Armed {
+        slot.state.set(SlotState::StatusSeen);
         mmio.write(ring.inactive_sentinel(), PIPE_RETRY_INACTIVE_SENTINEL);
         mmio.write(
             PIPE_IRQ_PENDING,
@@ -354,7 +353,7 @@ pub(crate) fn service_tx_retry(backend: &mut SingleProbeMacBackend, owned_mask: 
             if current == last {
                 pipe.disarm();
             }
-            pipes.busy.set(false);
+            pipes.clear_retry_ownership();
             mmio.write(
                 PIPE_IRQ_PENDING,
                 0_u32.wrapping_sub(owned_mask.wrapping_add(0x10)),

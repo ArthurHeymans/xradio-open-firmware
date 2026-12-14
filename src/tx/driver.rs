@@ -767,7 +767,7 @@ impl HostTxDriver {
         };
         if rate < 14
             || head_context.flags.get() & 0x600 != 0
-            || crate::mac::low_mac().receive_gate.get() != 0
+            || crate::mac::low_mac().receive_gate.get()
         {
             return false;
         }

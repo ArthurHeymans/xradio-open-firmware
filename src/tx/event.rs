@@ -118,7 +118,7 @@ pub(crate) fn capture_mac_fatal_postmortem<M: Hw>(
     output.current_pipe = u32::from(pipes.latched.get());
     output.current_pipe_record = u32::from(pipes.current_pipe.get());
     output.current_slot = u32::from(pipes.current_slot.get());
-    output.pipe_busy = u32::from(pipes.busy.get());
+    output.pipe_busy = u32::from(pipes.busy());
     output.event_readiness = mmio.read(MAC_EVENT_READINESS);
     output.pipe_irq_pending = mmio.read(PIPE_IRQ_PENDING);
     output.pipe_irq_trigger = mmio.read(PIPE_IRQ_TRIGGER);
@@ -231,7 +231,7 @@ pub fn enter_mac_fatal_quiescence(event: MacEvent, saved_scheduler_word: Schedul
             u32::from(record.producer.get())
                 | (u32::from(record.last.get()) << 8)
                 | (u32::from(record.current.get()) << 16)
-                | (u32::from(record.state.get()) << 24),
+                | (u32::from(record.state.get().code()) << 24),
             cursor_command as u32,
             cursor_command_word_0,
             cursor_command_word_14,
@@ -265,10 +265,10 @@ pub(crate) fn service_txp_pipe_tx_status(status: u8) {
     pipes.publish_current(pipe_index);
 
     let input = OrdinaryTxPipeStatusInput {
-        pipe_active: pipe.state.get() == 1,
+        pipe_active: pipe.state.get() == PipeState::Armed,
         expected_status: slot.expected_status.get(),
         slot_state: slot.state.get(),
-        global_busy: pipes.busy.get(),
+        global_busy: pipes.busy(),
         pipe_current: current,
         pipe_last: pipe.last.get(),
         pipe_status: pipe.watchdog.get(),
@@ -279,7 +279,7 @@ pub(crate) fn service_txp_pipe_tx_status(status: u8) {
     }
 
     // This write must precede the busy/suppression decision.
-    slot.state.set(5);
+    slot.state.set(SlotState::StatusSeen);
     let OrdinaryTxPipeStatusPlan::Complete {
         initialize_pipe_status,
         cursor,
@@ -337,7 +337,9 @@ pub(crate) fn service_tx_status(
         }
 
         let record = pipes().pipe(pipe);
-        if record.state.get() != 1 || record.current_slot().expected_status.get() == status {
+        if record.state.get() != PipeState::Armed
+            || record.current_slot().expected_status.get() == status
+        {
             return;
         }
         let mismatch = backend.mismatch[usize::from(pipe)].wrapping_add(1);
@@ -552,8 +554,8 @@ pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
     let current = pipe.current.get();
     let slot = pipe.slot(current);
 
-    pipes.busy.set(false);
-    slot.state.set(3);
+    pipes.clear_retry_ownership();
+    slot.state.set(SlotState::Transmitted);
     slot.transmitted_at.set(crate::platform::timer_now());
     pipe.progressed();
 
@@ -563,7 +565,7 @@ pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
     // through the status event the MAC raises once the response arrives. A
     // success the watchdog's recovery overtook finds the pipe disarmed and its
     // slots empty, and is ignored, as the vendor's is.
-    if pipe_state == 1 && retry_rate == 0xff {
+    if pipe_state == PipeState::Armed && retry_rate == 0xff {
         let Some(current_slot) = LiveTxSlot::new(pipes, pipe_index, current) else {
             crate::halt_always!();
         };
@@ -624,21 +626,21 @@ pub(crate) fn service_pipe_tx_start(pipe: u8) {
         let pipes = pipes();
         let record = pipes.pipe(pipe);
         let current = record.current.get();
-        if record.state.get() == 0 {
+        if record.state.get() == PipeState::Idle {
             return;
         }
         let Some(live_slot) = LiveTxSlot::new(pipes, pipe, current) else {
             crate::halt_always!();
         };
 
-        record.slot(current).state.set(2);
+        record.slot(current).state.set(SlotState::Started);
         record.progressed();
         let context = live_slot.context.get();
         if SEQUENCING.phy_operation.get() == 3 && dispatch_phy_command_2() == 4 {
             SEQUENCING.phy_operation.set(4);
         }
 
-        if record.state.get() == 1
+        if record.state.get() == PipeState::Armed
             && record.slot(current).prefix.get().is_none()
             && context.frame_control.get() & 0x0f != 4
             && context.flags.get() & 1 == 0

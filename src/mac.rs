@@ -57,6 +57,14 @@ impl Pas {
 pub(crate) const PAS_COUNT: usize = 3;
 
 /// Low-MAC state shared by the channel, JOIN and TX paths.
+/// Receiver power state tracked for the PHY/MAC handoff.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReceiverState {
+    Off,
+    Dozing,
+    Receiving,
+}
+
 pub(crate) struct LowMac {
     pub(crate) pas: [Pas; PAS_COUNT],
     /// PHY/rate configuration bits (`cfg` of the airtime helpers).
@@ -76,10 +84,9 @@ pub(crate) struct LowMac {
     /// Response selector (register 0x0a04).
     pub(crate) beacon_selector: Cell<u32>,
     pub(crate) current_channel: Cell<u16>,
-    /// Bit 0: packet receive disabled.
-    pub(crate) receive_gate: Cell<u8>,
-    /// 1 stopped .. 4 receiving.
-    pub(crate) receive_state: Cell<u8>,
+    /// Packet receive is disabled until the PHY resumes it.
+    pub(crate) receive_gate: Cell<bool>,
+    pub(crate) receive_state: Cell<ReceiverState>,
     /// Station MAC addresses of the two operating interfaces.
     pub(crate) own_mac: [[Cell<u8>; 6]; 2],
 }
@@ -99,8 +106,8 @@ impl LowMac {
             mode: Cell::new(0),
             beacon_selector: Cell::new(0),
             current_channel: Cell::new(0),
-            receive_gate: Cell::new(0),
-            receive_state: Cell::new(0),
+            receive_gate: Cell::new(false),
+            receive_state: Cell::new(ReceiverState::Off),
             own_mac: [const { [const { Cell::new(0) }; 6] }; 2],
         }
     }
@@ -939,7 +946,7 @@ pub fn begin_unjoined_scan_radio_stop() {
 pub fn finish_unjoined_scan_radio_stop() {
     let low_mac = low_mac();
     low_mac.current_channel.set(0);
-    low_mac.receive_state.set(0);
+    low_mac.receive_state.set(ReceiverState::Off);
     low_mac.pas.iter().for_each(|pas| pas.activity.set(1));
 }
 
@@ -974,7 +981,7 @@ pub fn initialize_startup_state(max_polls: u32) -> Result<(), MacStartupError> {
         }
     }
     let low_mac = low_mac();
-    low_mac.receive_gate.set(low_mac.receive_gate.get() | 1);
+    low_mac.receive_gate.set(true);
 
     // 0x152 -> 0x10024: collapse producer, consumer, scan, and release.
     dma.consumer.set(dma.producer.get());
@@ -1031,7 +1038,7 @@ pub fn initialize_startup_state(max_polls: u32) -> Result<(), MacStartupError> {
     // 0x26a -> 0x52c.
     platform::prepare_mac_receive_hardware();
 
-    low_mac.receive_state.set(0);
+    low_mac.receive_state.set(ReceiverState::Off);
 
     crate::tx::pipes().reset_control();
     Ok(())

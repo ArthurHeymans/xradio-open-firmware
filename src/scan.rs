@@ -384,8 +384,6 @@ impl Scan {
             {
                 if self.transition.start(_channel.number, 100_000).is_err() {
                     self.hardware_status = 1;
-                } else {
-                    self.transition.arm_settle(crate::platform::timer_now());
                 }
             }
             #[cfg(not(target_arch = "arm"))]
@@ -439,7 +437,6 @@ impl Scan {
             let channel = crate::vif::snapshot(interface).map_or(0, |state| state.channel);
             match self.transition.start(channel, 100_000) {
                 Ok(()) => {
-                    self.transition.arm_settle(crate::platform::timer_now());
                     self.phase = ScanPhase::Returning { interface };
                     return None;
                 }

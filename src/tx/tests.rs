@@ -183,7 +183,7 @@ fn unmatched_input(current: u8, last: u8) -> OrdinaryTxPipeStatusInput {
     OrdinaryTxPipeStatusInput {
         pipe_active: true,
         expected_status: 0x11,
-        slot_state: 3,
+        slot_state: SlotState::Transmitted,
         global_busy: false,
         pipe_current: current,
         pipe_last: last,
@@ -201,16 +201,15 @@ fn matching_status_still_uses_the_vendor_plan() {
 }
 
 #[test]
-fn pipe_watchdog_ignores_unprogrammed_or_idle_pipes() {
-    assert_eq!(plan_pipe_watchdog(false, true, 5), PipeWatchdogAction::Idle);
-    assert_eq!(plan_pipe_watchdog(true, false, 5), PipeWatchdogAction::Idle);
+fn pipe_watchdog_ignores_idle_pipes() {
+    assert_eq!(plan_pipe_watchdog(false, 5), PipeWatchdogAction::Idle);
 }
 
 #[test]
 fn stopping_a_ring_moves_both_cursors_past_the_armed_batch() {
     let pipes = programmed_pipes();
     let record = pipes.pipe(2);
-    record.state.set(1);
+    record.state.set(PipeState::Armed);
     record.last.set(3);
     let ring = record.hardware_ring(2).unwrap();
     let mut mmio = MockHw::new();
@@ -245,20 +244,14 @@ fn a_stuck_batch_retires_current_through_last_across_the_wrap() {
 fn pipe_watchdog_counts_down_then_nudges_then_expires() {
     // Arming reloads the counter to 5, so an armed pipe that never
     // completes walks 5 -> 3 healthy, 2 -> 1 nudging, then expires.
-    assert_eq!(plan_pipe_watchdog(true, true, 5), PipeWatchdogAction::Tick);
-    assert_eq!(plan_pipe_watchdog(true, true, 3), PipeWatchdogAction::Tick);
-    assert_eq!(plan_pipe_watchdog(true, true, 2), PipeWatchdogAction::Nudge);
-    assert_eq!(plan_pipe_watchdog(true, true, 1), PipeWatchdogAction::Nudge);
-    assert_eq!(
-        plan_pipe_watchdog(true, true, 0),
-        PipeWatchdogAction::Expired
-    );
+    assert_eq!(plan_pipe_watchdog(true, 5), PipeWatchdogAction::Tick);
+    assert_eq!(plan_pipe_watchdog(true, 3), PipeWatchdogAction::Tick);
+    assert_eq!(plan_pipe_watchdog(true, 2), PipeWatchdogAction::Nudge);
+    assert_eq!(plan_pipe_watchdog(true, 1), PipeWatchdogAction::Nudge);
+    assert_eq!(plan_pipe_watchdog(true, 0), PipeWatchdogAction::Expired);
     // The vendor read is signed, so an overshoot stays expired rather than
     // wrapping back into the healthy range.
-    assert_eq!(
-        plan_pipe_watchdog(true, true, -1),
-        PipeWatchdogAction::Expired
-    );
+    assert_eq!(plan_pipe_watchdog(true, -1), PipeWatchdogAction::Expired);
 }
 
 #[test]
@@ -279,12 +272,20 @@ fn hardware_ring_identity_is_exact_for_each_pipe() {
 
 #[test]
 fn success_marker_gate_ignores_slot_kind_but_not_its_own_conditions() {
-    assert!(success_marker_resets_backoff(1, 0xff, 0));
+    assert!(success_marker_resets_backoff(PipeState::Armed, 0xff, 0));
     // Bit 4 (lifetime) is a different gate and must not block the reset.
-    assert!(success_marker_resets_backoff(1, 0xff, 1 << 4));
-    assert!(!success_marker_resets_backoff(0, 0xff, 0));
-    assert!(!success_marker_resets_backoff(1, 0x0c, 0));
-    assert!(!success_marker_resets_backoff(1, 0xff, 1 << 15));
+    assert!(success_marker_resets_backoff(
+        PipeState::Armed,
+        0xff,
+        1 << 4
+    ));
+    assert!(!success_marker_resets_backoff(PipeState::Idle, 0xff, 0));
+    assert!(!success_marker_resets_backoff(PipeState::Armed, 0x0c, 0));
+    assert!(!success_marker_resets_backoff(
+        PipeState::Armed,
+        0xff,
+        1 << 15
+    ));
 }
 
 #[test]
@@ -292,7 +293,7 @@ fn status_hook_reset_follows_the_completion_gates_only() {
     let input = OrdinaryTxPipeStatusInput {
         pipe_active: true,
         expected_status: 4,
-        slot_state: 3,
+        slot_state: SlotState::Transmitted,
         global_busy: false,
         pipe_current: 0,
         pipe_last: 0,
@@ -308,7 +309,7 @@ fn status_hook_reset_follows_the_completion_gates_only() {
             ..input
         },
         OrdinaryTxPipeStatusInput {
-            slot_state: 5,
+            slot_state: SlotState::StatusSeen,
             ..input
         },
         OrdinaryTxPipeStatusInput {
@@ -357,7 +358,6 @@ fn single_probe_publication_preserves_vendor_trigger_and_go_order() {
     pas.packed_aifs.set(0x55);
     pas.txop_limit[1].set(64);
     low_mac.edca_slot_timing.set(0x44);
-    pipes.pipe(0).control.set(8);
     pipes.active_tx.set(2);
 
     let result = execute_single_probe_publication(
@@ -378,12 +378,11 @@ fn single_probe_publication_preserves_vendor_trigger_and_go_order() {
     assert_eq!(mmio.get(PIPE_IRQ_TRIGGER), 1 << 25);
     assert_eq!(pipes.active_tx.get(), 3);
     let pipe = pipes.pipe(0);
-    assert_eq!(pipe.slot(0).state.get(), 1);
+    assert_eq!(pipe.slot(0).state.get(), SlotState::Published);
     assert_eq!(pipe.slot(0).duration.get(), 0x0010_0000);
     assert_eq!(mmio.get(hardware_ring), 0x0010_0000);
     assert_eq!((pipe.last.get(), pipe.current.get()), (0, 0));
-    assert_eq!(pipe.state.get(), 1);
-    assert_eq!(pipe.control.get(), 9);
+    assert_eq!(pipe.state.get(), PipeState::Armed);
     assert_eq!(pipe.watchdog.get(), PIPE_WATCHDOG_RELOAD);
     assert_eq!(mmio.get(hardware_ring + 0x14), 1);
 
@@ -407,16 +406,15 @@ fn staged_two_slot_batch_triggers_once_and_publishes_both_durations() {
     let record = pipes.pipe(pipe);
     record.slot(3).duration.set(0x1111);
     record.slot(0).duration.set(0x2222);
-    record.control.set(8);
     pipes.active_tx.set(4);
 
     assert!(finalize_staged_pipe(&mut mmio, &pipes, pipe, 3, 0));
 
     assert_eq!(mmio.get(PIPE_IRQ_TRIGGER), (1_u32 << pipe) << 25);
-    assert_eq!(record.slot(3).state.get(), 1);
-    assert_eq!(record.slot(0).state.get(), 1);
+    assert_eq!(record.slot(3).state.get(), SlotState::Published);
+    assert_eq!(record.slot(0).state.get(), SlotState::Published);
     assert_eq!(pipes.active_tx.get(), 6);
-    assert_eq!((record.state.get(), record.control.get()), (1, 9));
+    assert_eq!(record.state.get(), PipeState::Armed);
     assert_eq!(record.watchdog.get(), PIPE_WATCHDOG_RELOAD);
     assert_eq!(mmio.get(hardware_ring + 0x14), 1);
     let duration_writes = mmio.writes[..mmio.write_count]
@@ -586,7 +584,12 @@ fn staged_four_slot_batch_wraps_once_and_triggers_once() {
     assert!(finalize_staged_pipe(&mut mmio, &pipes, pipe, 2, 1));
 
     assert_eq!(mmio.get(PIPE_IRQ_TRIGGER), (1_u32 << pipe) << 25);
-    assert!(record.slots.iter().all(|slot| slot.state.get() == 1));
+    assert!(
+        record
+            .slots
+            .iter()
+            .all(|slot| slot.state.get() == SlotState::Published)
+    );
     assert_eq!(pipes.active_tx.get(), 11);
     assert_eq!(mmio.get(hardware_ring + 0x14), 1);
     let duration_writes = mmio.writes[..mmio.write_count]
@@ -602,7 +605,7 @@ fn ordinary_status_plan_marks_before_suppression_and_reuses_completion_helper_bo
     let input = OrdinaryTxPipeStatusInput {
         pipe_active: true,
         expected_status: 0x0b,
-        slot_state: 3,
+        slot_state: SlotState::Transmitted,
         global_busy: true,
         pipe_current: 1,
         pipe_last: 2,
@@ -657,7 +660,7 @@ fn fatal_postmortem_captures_pre_acknowledgement_ownership_state() {
     pipes.latched.set(2);
     pipes.current_pipe.set(1);
     pipes.current_slot.set(3);
-    pipes.busy.set(true);
+    pipes.pipe(0).slot(0).state.set(SlotState::RetryOwned);
     mmio.set(MAC_EVENT_READINESS, 0xffff_ffff);
     mmio.set(PIPE_IRQ_PENDING, 0x400);
     mmio.set(PIPE_IRQ_TRIGGER, 1 << 27);

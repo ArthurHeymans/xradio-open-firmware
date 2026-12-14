@@ -14,8 +14,9 @@ use super::ContextId;
 use super::hw::{read_u8, read_u16, write_u8, write_u16, write_u32};
 #[cfg(target_arch = "arm")]
 use super::{
-    ACCESS_CATEGORY_TO_QUEUE, CLASS_HOST, NO_AGGREGATE, Protection, QUEUE_TO_ACCESS_CATEGORY,
-    STATUS_PENDING, SlotImage, contexts, emit_protection_descriptor, pipes,
+    ACCESS_CATEGORY_TO_QUEUE, CLASS_HOST, NO_AGGREGATE, PipeState, Protection,
+    QUEUE_TO_ACCESS_CATEGORY, STATUS_PENDING, SlotImage, contexts, emit_protection_descriptor,
+    pipes,
 };
 #[cfg(target_arch = "arm")]
 use crate::packet_ram;
@@ -991,7 +992,7 @@ fn reserve_non_aggregate_scheduler_at(
     if retained.phase != HostTxPhase::PasQueued {
         return Err(SchedulerReserveError::WrongPhase);
     }
-    if crate::mac::low_mac().receive_gate.get() != 0 {
+    if crate::mac::low_mac().receive_gate.get() {
         return Err(SchedulerReserveError::SchedulerBlocked);
     }
 
@@ -1108,7 +1109,7 @@ fn reserve_non_aggregate_scheduler_at(
 #[cfg(target_arch = "arm")]
 fn idle_pipe_mask() -> u8 {
     (0..4_u8)
-        .filter(|&pipe| pipes().pipe(pipe).state.get() == 0)
+        .filter(|&pipe| pipes().pipe(pipe).state.get() == PipeState::Idle)
         .fold(0, |mask, pipe| mask | (1 << pipe))
 }
 

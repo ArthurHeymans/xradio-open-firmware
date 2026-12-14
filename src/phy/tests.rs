@@ -43,9 +43,11 @@ fn channel6_gain_input(rate: u8, power_tenths_dbm: i32) -> GainComputationInput 
 fn cooperative_transition_waits_across_timer_wrap() {
     let mut scheduler = ChannelTransitionScheduler::new();
     assert!(scheduler.is_idle());
-    scheduler.state = 1;
-    scheduler.arm_settle(0xffff_fff0);
-    assert_eq!(scheduler.deadline, 0x68);
+    scheduler.begin_settling_for_test(0xffff_fff0u32.wrapping_add(0x78));
+    assert!(matches!(
+        scheduler.state,
+        TransitionState::Settling { deadline: 0x68, .. }
+    ));
     assert_eq!(scheduler.service(0x20), Ok(None));
     assert!(!scheduler.is_idle());
 }
