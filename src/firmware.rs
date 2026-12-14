@@ -147,7 +147,7 @@ impl Firmware {
             | u32::from(self.pending_indications.set_pm_complete) << 3
             | u32::from(self.pending_tx_confirmation.is_some()) << 4
             | u32::from(self.beacons.unreported().is_some()) << 5
-            | u32::from(tx::host_management_runtime_active(self.tx_engine)) << 6
+            | u32::from(self.tx_engine.publisher_active()) << 6
             | u32::from(self.beacons.signal.unreported().is_some()) << 7
             | u32::from(self.ap.multicast_start_owed()) << 8;
         let activity = self.transport.activity(Activity::new().with(own));
@@ -196,7 +196,7 @@ impl Firmware {
         self.radio.settled()
             && self.crypto.settled()
             && self.host_tx_driver.management_runtime_available()
-            && tx::probe_runtime_quiescent(self.tx_engine)
+            && self.tx_engine.quiescent()
             && self.pending_tx_confirmation.is_none()
             && self.held_request.is_none()
             && self.power_save.settled()
@@ -321,12 +321,12 @@ impl Firmware {
         self.host_tx_driver.service(
             self.tx_engine,
             self.radio.fifo(),
-            !tx::host_management_runtime_active(self.tx_engine) && !block_ack_waiting,
+            !self.tx_engine.publisher_active() && !block_ack_waiting,
         );
 
         let management_runtime_available = self.host_tx_driver.management_runtime_available();
 
-        if (management_runtime_available || tx::host_management_runtime_active(self.tx_engine))
+        if (management_runtime_available || self.tx_engine.publisher_active())
             && self.pending_tx_confirmation.is_none()
             && let tx::HostManagementTxReport::Completed {
                 owner,
@@ -358,7 +358,7 @@ impl Firmware {
         if !key_change_pending
             && !vif::is_scanning()
             && self.pending_tx_confirmation.is_none()
-            && !tx::host_management_runtime_active(self.tx_engine)
+            && !self.tx_engine.publisher_active()
             && self.host_tx_driver.hardware_idle()
             && let Some(if_id) = vif::active_interface()
         {

@@ -377,23 +377,23 @@ pub fn service_host_class0_runtime(
     engine: &mut TxEngine,
     max_events: u32,
 ) -> Option<HostClass0Completion> {
-    service_mac_runtime(&engine.mac, &mut engine.probe.backend, max_events);
-    engine.probe.backend.take_completion()
+    service_mac_runtime(&engine.mac, &mut engine.backend, max_events);
+    engine.backend.take_completion()
 }
 
 /// Drain completions queued since the last MAC service (aggregate members
 /// resolved against a BlockAck), and hand back one.
 #[cfg(target_arch = "arm")]
 pub fn drain_host_class0_completions(engine: &mut TxEngine) -> Option<HostClass0Completion> {
-    service_completion_drain(&engine.mac, &mut engine.probe.backend);
-    engine.probe.backend.take_completion()
+    service_completion_drain(&engine.mac, &mut engine.backend);
+    engine.backend.take_completion()
 }
 
 /// Drain another completion produced by the most recent class-0 MAC service.
 /// A single completion-ring pass may retire every slot in a batch.
 #[cfg(target_arch = "arm")]
 pub fn take_host_class0_completion(engine: &mut TxEngine) -> Option<HostClass0Completion> {
-    engine.probe.backend.take_completion()
+    engine.backend.take_completion()
 }
 
 /// `txp_fn_2441` (`0x91ec`) for a non-aggregate slot: stamp the frame with

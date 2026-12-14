@@ -267,8 +267,7 @@ impl Scan {
     ) -> Option<Stop> {
         match stop {
             Stop::Quiesce => {
-                if !crate::tx::probe_runtime_quiescent(engine) || radio.host_transfer_outstanding()
-                {
+                if !engine.quiescent() || radio.host_transfer_outstanding() {
                     return Some(stop);
                 }
                 crate::mac::begin_unjoined_scan_radio_stop();

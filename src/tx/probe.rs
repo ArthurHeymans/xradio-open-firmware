@@ -444,30 +444,20 @@ pub enum ActiveProbeReport {
     },
 }
 
+/// Single-context publisher state: either idle, sending one scan probe, or
+/// sending one host/firmware management frame.
 #[cfg(target_arch = "arm")]
-pub(crate) struct ActiveProbeRuntime {
-    pub(crate) backend: SingleProbeMacBackend,
-    pub(crate) published: Option<PublishedProbePublication>,
-    pub(crate) opportunity: Option<crate::scan::ProbeOpportunity>,
-    pub(crate) host_published: Option<PublishedProbePublication>,
-    pub(crate) host_owner: ManagementOwner,
-    pub(crate) completed_count: u32,
-    pub(crate) diagnostic: u16,
-}
-
-#[cfg(target_arch = "arm")]
-impl ActiveProbeRuntime {
-    pub(crate) const fn new() -> Self {
-        Self {
-            backend: SingleProbeMacBackend::new(),
-            published: None,
-            opportunity: None,
-            host_published: None,
-            host_owner: ManagementOwner::BlockAck,
-            completed_count: 0,
-            diagnostic: 0,
-        }
-    }
+#[derive(Clone, Copy)]
+pub(crate) enum Publisher {
+    Idle,
+    Probe {
+        publication: PublishedProbePublication,
+        opportunity: crate::scan::ProbeOpportunity,
+    },
+    Management {
+        publication: PublishedProbePublication,
+        owner: ManagementOwner,
+    },
 }
 
 /// Scan-owned active probe transmission. Publications are serialized through
@@ -483,39 +473,41 @@ pub fn service_active_probe(
     ssid: &[u8],
     max_events: u32,
 ) -> ActiveProbeReport {
-    let runtime = &mut engine.probe;
-    if runtime.host_published.is_some() {
-        // Hand the opportunity back: dropped, it left the scan waiting for a
-        // probe that never went out.
-        return opportunity.map_or(ActiveProbeReport::Servicing, |opportunity| {
-            ActiveProbeReport::Deferred { opportunity }
-        });
-    }
-    if let Some(published) = runtime.published {
-        let Some(completion) =
-            service_single_probe_runtime(&engine.mac, &mut runtime.backend, max_events)
-        else {
-            runtime.diagnostic = 0x2000;
-            return ActiveProbeReport::Servicing;
-        };
-        let context = completion.context;
-        let status = completion.status;
-        if context != published.context {
-            terminal_probe_backend_fault(&engine.mac.pipes, published.pipe);
+    match engine.publisher {
+        Publisher::Management { .. } => {
+            // Hand the opportunity back: dropped, it left the scan waiting for a
+            // probe that never went out.
+            return opportunity.map_or(ActiveProbeReport::Servicing, |opportunity| {
+                ActiveProbeReport::Deferred { opportunity }
+            });
         }
-        let Some(opportunity) = runtime.opportunity.take() else {
-            terminal_probe_backend_fault(&engine.mac.pipes, published.pipe);
-        };
-        runtime.published = None;
-        runtime.completed_count = runtime.completed_count.saturating_add(1);
-
-        runtime.diagnostic =
-            0x3000 | ((runtime.completed_count.min(0x0f) as u16) << 8) | (status & 0x00ff);
-        return ActiveProbeReport::Completed {
+        Publisher::Probe {
+            publication: published,
             opportunity,
-            context,
-            status,
-        };
+        } => {
+            let Some(completion) =
+                service_single_probe_runtime(&engine.mac, &mut engine.backend, max_events)
+            else {
+                engine.probe_diagnostic = 0x2000;
+                return ActiveProbeReport::Servicing;
+            };
+            let context = completion.context;
+            let status = completion.status;
+            if context != published.context {
+                terminal_probe_backend_fault(&engine.mac.pipes, published.pipe);
+            }
+            engine.publisher = Publisher::Idle;
+            engine.probe_completed_count = engine.probe_completed_count.saturating_add(1);
+
+            engine.probe_diagnostic =
+                0x3000 | ((engine.probe_completed_count.min(0x0f) as u16) << 8) | (status & 0x00ff);
+            return ActiveProbeReport::Completed {
+                opportunity,
+                context,
+                status,
+            };
+        }
+        Publisher::Idle => {}
     }
 
     let Some(opportunity) = opportunity else {
@@ -532,20 +524,22 @@ pub fn service_active_probe(
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
-            runtime.diagnostic = 0xf000 | error as u16;
+            engine.probe_diagnostic = 0xf000 | error as u16;
             return ActiveProbeReport::Failed { opportunity, error };
         }
     };
-    let published = match prepared.publish(&engine.mac, &mut runtime.backend) {
+    let published = match prepared.publish(&engine.mac, &mut engine.backend) {
         Ok(published) => published,
         Err(error) => {
-            runtime.diagnostic = 0xf100 | error as u16;
+            engine.probe_diagnostic = 0xf100 | error as u16;
             return ActiveProbeReport::Failed { opportunity, error };
         }
     };
-    runtime.published = Some(published);
-    runtime.opportunity = Some(opportunity);
-    runtime.diagnostic = 0x1000 | u16::from(published.pipe) | (u16::from(published.slot) << 4);
+    engine.publisher = Publisher::Probe {
+        publication: published,
+        opportunity,
+    };
+    engine.probe_diagnostic = 0x1000 | u16::from(published.pipe) | (u16::from(published.slot) << 4);
     ActiveProbeReport::Published {
         opportunity,
         publication: published,
@@ -587,63 +581,62 @@ pub enum HostManagementTxReport {
 /// # Safety
 /// The caller must exclusively service the MAC event FIFO and completion ring.
 #[cfg(target_arch = "arm")]
-pub fn host_management_runtime_active(engine: &TxEngine) -> bool {
-    let runtime = &engine.probe;
-    runtime.host_published.is_some() || runtime.published.is_some()
-}
-
-#[cfg(target_arch = "arm")]
 pub fn service_host_management_tx(
     engine: &mut TxEngine,
     crypto: &mut crate::crypto::Crypto,
     request: Option<(&crate::wsm::TxRequest<'_>, u8, ManagementOwner)>,
     max_events: u32,
 ) -> HostManagementTxReport {
-    let runtime = &mut engine.probe;
-    if let Some(published) = runtime.host_published {
-        if let Some((request, ..)) = request {
-            return HostManagementTxReport::Failed {
-                packet_id: request.packet_id,
-                error: ProbeBuildError::PipeSlotBusy,
+    match engine.publisher {
+        Publisher::Management {
+            publication: published,
+            owner,
+        } => {
+            if let Some((request, ..)) = request {
+                return HostManagementTxReport::Failed {
+                    packet_id: request.packet_id,
+                    error: ProbeBuildError::PipeSlotBusy,
+                };
+            }
+            let Some(completion) =
+                service_single_probe_runtime(&engine.mac, &mut engine.backend, max_events)
+            else {
+                return HostManagementTxReport::Servicing;
+            };
+            let context = completion.context;
+            let completion_status = completion.status;
+            if context != published.context {
+                terminal_probe_backend_fault(&engine.mac.pipes, published.pipe);
+            }
+            engine.publisher = Publisher::Idle;
+            let status = wsm_status_from_internal(completion_status);
+            return HostManagementTxReport::Completed {
+                owner,
+                status,
+                tx_rate: completion.tx_rate,
+                ack_failures: completion.ack_failures,
             };
         }
-        let Some(completion) =
-            service_single_probe_runtime(&engine.mac, &mut runtime.backend, max_events)
-        else {
-            return HostManagementTxReport::Servicing;
-        };
-        let context = completion.context;
-        let completion_status = completion.status;
-        if context != published.context {
-            terminal_probe_backend_fault(&engine.mac.pipes, published.pipe);
+        Publisher::Probe { .. } => {
+            return match request {
+                Some((request, ..)) => HostManagementTxReport::Failed {
+                    packet_id: request.packet_id,
+                    error: ProbeBuildError::PipeSlotBusy,
+                },
+                None => HostManagementTxReport::Servicing,
+            };
         }
-        runtime.host_published = None;
-        let status = wsm_status_from_internal(completion_status);
-        return HostManagementTxReport::Completed {
-            owner: runtime.host_owner,
-            status,
-            tx_rate: completion.tx_rate,
-            ack_failures: completion.ack_failures,
-        };
+        Publisher::Idle => {}
     }
 
     let Some((request, if_id, owner)) = request else {
-        if runtime.published.is_some() {
-            return HostManagementTxReport::Servicing;
-        }
         // Vendor source 0x16 services `mac_irq_handler()` continuously from
         // FIQ, including between host transmissions. Cooperatively drain the
         // FIFO and completion task here as well, otherwise beacon/radio/pipe
         // events remain stale until the next class-6 publication.
-        let _ = service_single_probe_runtime(&engine.mac, &mut runtime.backend, max_events);
+        let _ = service_single_probe_runtime(&engine.mac, &mut engine.backend, max_events);
         return HostManagementTxReport::Idle;
     };
-    if runtime.published.is_some() {
-        return HostManagementTxReport::Failed {
-            packet_id: request.packet_id,
-            error: ProbeBuildError::PipeSlotBusy,
-        };
-    }
     let prepared = match prepare_host_management_publication(
         &engine.mac,
         &mut engine.scratch,
@@ -659,7 +652,7 @@ pub fn service_host_management_tx(
             };
         }
     };
-    let published = match prepared.publish(&engine.mac, &mut runtime.backend) {
+    let published = match prepared.publish(&engine.mac, &mut engine.backend) {
         Ok(published) => published,
         Err(error) => {
             return HostManagementTxReport::Failed {
@@ -668,8 +661,10 @@ pub fn service_host_management_tx(
             };
         }
     };
-    runtime.host_published = Some(published);
-    runtime.host_owner = owner;
+    engine.publisher = Publisher::Management {
+        publication: published,
+        owner,
+    };
     HostManagementTxReport::Published {
         packet_id: request.packet_id,
     }
@@ -789,24 +784,13 @@ pub fn publish_block_ack_frame(
 }
 
 #[cfg(target_arch = "arm")]
-pub fn probe_runtime_quiescent(engine: &TxEngine) -> bool {
-    let runtime = &engine.probe;
-    runtime.published.is_none()
-        && runtime.host_published.is_none()
-        && engine.mac.contexts.internal_in_use() == 0
-        && engine.mac.contexts.active_pas.get() == 0
-        && engine.mac.completions.is_empty()
-        && engine.mac.pipes.active_tx.get() == 0
-}
-
-#[cfg(target_arch = "arm")]
 pub fn fatal_scan_stop_timeout(engine: &TxEngine) -> ! {
     terminal_probe_backend_fault(&engine.mac.pipes, 0)
 }
 
 #[cfg(target_arch = "arm")]
 pub fn active_probe_diagnostic_word(engine: &TxEngine) -> u16 {
-    engine.probe.diagnostic
+    engine.probe_diagnostic
 }
 
 #[cfg(not(target_arch = "arm"))]

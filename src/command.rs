@@ -179,9 +179,7 @@ const DRAIN_US: u32 = 1_000_000;
 /// bound.
 fn waits_for_drain(firmware: &crate::firmware::Firmware, request: &ReceivedRequest) -> bool {
     match request.id {
-        crate::wsm::RESET_REQ_ID => {
-            request.link_id == 0 && !crate::tx::probe_runtime_quiescent(firmware.tx_engine)
-        }
+        crate::wsm::RESET_REQ_ID => request.link_id == 0 && !firmware.tx_engine.quiescent(),
         crate::wsm::TX_REQ_ID => {
             !firmware.host_tx_driver.management_runtime_available()
                 && crate::wsm::TxRequest::parse(request.buffer.payload())
@@ -219,8 +217,8 @@ pub fn service_one(firmware: &mut crate::firmware::Firmware, now: u32) {
         {
             // Confirming owners cannot emit again. RX jobs do not hold this gate:
             // their captured epochs already prevent publication after revocation.
-            let quiet = firmware.host_tx_driver.key_change_drained()
-                && tx::probe_runtime_quiescent(firmware.tx_engine);
+            let quiet =
+                firmware.host_tx_driver.key_change_drained() && firmware.tx_engine.quiescent();
             match change.progress(firmware.crypto, quiet, since, now) {
                 key_change::Progress::Waiting => {
                     firmware.held_request = Some(HeldRequest { request, since });

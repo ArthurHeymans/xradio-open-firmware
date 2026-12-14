@@ -139,7 +139,13 @@ impl MacTx {
 pub struct TxEngine {
     pub(crate) mac: MacTx,
     #[cfg(target_arch = "arm")]
-    pub(crate) probe: ActiveProbeRuntime,
+    pub(crate) backend: SingleProbeMacBackend,
+    #[cfg(target_arch = "arm")]
+    pub(crate) publisher: Publisher,
+    #[cfg(target_arch = "arm")]
+    pub(crate) probe_completed_count: u32,
+    #[cfg(target_arch = "arm")]
+    pub(crate) probe_diagnostic: u16,
     pub(crate) scratch: PreparedProbe,
     pub ba: ba::PeerSessions,
     /// The peer's minimum MPDU start spacing (association MIB), 0..=7.
@@ -160,14 +166,31 @@ impl TxEngine {
     /// Changes whenever the MAC reports an event or completes a frame.
     pub fn activity(&self, activity: crate::activity::Activity) -> crate::activity::Activity {
         #[cfg(target_arch = "arm")]
-        let activity = activity.with(self.probe.backend.serviced);
+        let activity = activity.with(self.backend.serviced);
         activity
     }
 
     /// The host's rate policies, which the MAC backend's retries follow.
     #[cfg(target_arch = "arm")]
     pub fn rate_policies(&mut self) -> &mut crate::rate_policy::RatePolicies {
-        &mut self.probe.backend.rate_policies
+        &mut self.backend.rate_policies
+    }
+
+    /// Whether no probe, management frame, internal context, PAS frame,
+    /// completion, or active TX slot is in flight.
+    #[cfg(target_arch = "arm")]
+    pub fn quiescent(&self) -> bool {
+        matches!(self.publisher, Publisher::Idle)
+            && self.mac.contexts.internal_in_use() == 0
+            && self.mac.contexts.active_pas.get() == 0
+            && self.mac.completions.is_empty()
+            && self.mac.pipes.active_tx.get() == 0
+    }
+
+    /// Whether the single-context probe/management publisher owns a frame.
+    #[cfg(target_arch = "arm")]
+    pub fn publisher_active(&self) -> bool {
+        !matches!(self.publisher, Publisher::Idle)
     }
 
     /// Count of MAC TBTT events observed by the event loop.
@@ -195,7 +218,13 @@ impl TxEngine {
         Self {
             mac: MacTx::new(),
             #[cfg(target_arch = "arm")]
-            probe: ActiveProbeRuntime::new(),
+            backend: SingleProbeMacBackend::new(),
+            #[cfg(target_arch = "arm")]
+            publisher: Publisher::Idle,
+            #[cfg(target_arch = "arm")]
+            probe_completed_count: 0,
+            #[cfg(target_arch = "arm")]
+            probe_diagnostic: 0,
             scratch: PreparedProbe::new(),
             ba: ba::PeerSessions::new(),
             mpdu_start_spacing: 0,

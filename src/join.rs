@@ -23,7 +23,7 @@ pub fn validate_sta_join(
     if !request.supported_sta_shape() {
         return Err(JoinError::Unsupported);
     }
-    if !crate::tx::probe_runtime_quiescent(engine) {
+    if !engine.quiescent() {
         return Err(JoinError::VifState);
     }
     let station_id = station_id.ok_or(JoinError::NotConfigured)?;
@@ -66,7 +66,7 @@ pub fn listen(
     engine: &crate::tx::TxEngine,
     request: &crate::wsm::StartRequest<'_>,
 ) -> Result<(), JoinError> {
-    if crate::vif::any_active() || !crate::tx::probe_runtime_quiescent(engine) {
+    if crate::vif::any_active() || !engine.quiescent() {
         return Err(JoinError::VifState);
     }
     crate::phy::run_channel_transition(request.channel_number, 100_000)
@@ -84,7 +84,7 @@ pub fn validate_ap_start(
     interface: crate::vif::Interface,
     request: &crate::wsm::StartRequest<'_>,
 ) -> Result<[u8; 6], JoinError> {
-    if !crate::tx::probe_runtime_quiescent(engine) {
+    if !engine.quiescent() {
         return Err(JoinError::VifState);
     }
     let own_mac = station_id.ok_or(JoinError::NotConfigured)?;
@@ -169,7 +169,7 @@ pub fn reset(
     radio: &mut crate::radio::Radio,
     interface: crate::vif::Interface,
 ) -> bool {
-    if crate::vif::is_active(interface.index()) && !crate::tx::probe_runtime_quiescent(engine) {
+    if crate::vif::is_active(interface.index()) && !engine.quiescent() {
         return false;
     }
     engine.ba.reset();

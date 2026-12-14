@@ -839,8 +839,7 @@ pub fn publish_host_class0_slot(
             return Err(ProbeBuildError::PipeSlotOwnershipMismatch);
         }
     }
-    let runtime = &mut engine.probe;
-    if !runtime
+    if !engine
         .backend
         .register_publication(batch, context, pipe, slot)
     {
@@ -848,7 +847,7 @@ pub fn publish_host_class0_slot(
     }
     if protected.is_some() {
         let prefix_index = usize::from(pipe * 4 + (slot.wrapping_sub(1) & 3));
-        runtime.backend.retry[prefix_index].reset();
+        engine.backend.retry[prefix_index].reset();
         execute_protected_publication(&mut Mmio, &engine.mac, pipe, slot, context);
     } else {
         execute_single_probe_publication(
