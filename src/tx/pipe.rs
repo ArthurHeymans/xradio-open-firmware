@@ -6,7 +6,6 @@
 //! for them: which slot the scheduler fills next, which one the MAC is on, and
 //! which frame owns each slot.
 
-use crate::global::Global;
 use core::cell::Cell;
 
 use super::*;
@@ -253,12 +252,6 @@ impl Pipes {
     pub(crate) fn busy(&self) -> bool {
         self.retry_owner.get().is_some()
     }
-}
-
-static PIPES: Global<Pipes> = Global::new(Pipes::new());
-
-pub(crate) fn pipes() -> &'static Pipes {
-    &PIPES
 }
 
 /// The access category each hardware queue (pipe) serves, and back.
@@ -638,7 +631,7 @@ fn retire_stuck_batch(mac: &MacTx, pipe: u8, next_head: u8) {
     if pipe >= 4 {
         crate::halt_always!();
     }
-    let pipes = pipes();
+    let pipes = &mac.pipes;
     let record = pipes.pipe(pipe);
     for slot in unfinished_slots(record.current.get(), record.last.get()) {
         // A retry owned the slot and holds every pipe's ordinary status
@@ -676,7 +669,7 @@ pub const PROGRESS_WAIT_US: u32 = 100_000;
 /// Returns the number of pipes recovered.
 #[cfg(target_arch = "arm")]
 pub fn service_response_timeouts(engine: &TxEngine, now: u32) -> u32 {
-    let pipes = pipes();
+    let pipes = &engine.mac.pipes;
     let mut recovered = 0;
     for index in 0..4_u8 {
         let pipe = pipes.pipe(index);
@@ -756,7 +749,7 @@ pub const fn plan_pipe_watchdog(armed: bool, counter: i8) -> PipeWatchdogAction 
 /// Must run from the single-threaded firmware context that owns pipe state.
 #[cfg(target_arch = "arm")]
 pub fn service_pipe_watchdog_tick(engine: &TxEngine) {
-    let pipes = pipes();
+    let pipes = &engine.mac.pipes;
     let mut nudge = false;
     let mut expired = false;
     for index in 0..4_u8 {
@@ -826,7 +819,7 @@ pub fn publish_host_class0_slot(
     if !context.is_host() || pipe >= 4 || slot >= 4 {
         return Err(ProbeBuildError::UnsupportedPublicationShape);
     }
-    let pipes = pipes();
+    let pipes = &engine.mac.pipes;
     if !single_frame_slot_matches(pipes.pipe(pipe).slot(slot), context) {
         return Err(ProbeBuildError::PipeSlotOwnershipMismatch);
     }
@@ -1079,8 +1072,13 @@ pub(crate) fn finalize_staged_pipe<M: Hw>(
 /// Every slot from `first_slot` through `last_slot` must be reserved by the
 /// caller in this pipe.
 #[cfg(target_arch = "arm")]
-pub fn finalize_staged_host_class0_pipe(pipe: u8, first_slot: u8, last_slot: u8) {
-    if !finalize_staged_pipe(&mut Mmio, pipes(), pipe, first_slot, last_slot) {
+pub fn finalize_staged_host_class0_pipe(
+    engine: &TxEngine,
+    pipe: u8,
+    first_slot: u8,
+    last_slot: u8,
+) {
+    if !finalize_staged_pipe(&mut Mmio, &engine.mac.pipes, pipe, first_slot, last_slot) {
         crate::halt_always!();
     }
 }

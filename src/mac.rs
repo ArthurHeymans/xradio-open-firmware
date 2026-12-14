@@ -868,7 +868,7 @@ pub fn reprogram_after_channel() {
     save_register_context();
 }
 
-fn rebuild_pipe_state() {
+fn rebuild_pipe_state(pipes: &crate::tx::Pipes) {
     // `prepare_packet_dma` already programmed these once, before MAC core
     // enable, which is where vendor's `mac_hw_init_pipes` does it and the only
     // time vendor does it (`annotated-main.c:18541-18587`). Repeating it here
@@ -893,7 +893,7 @@ fn rebuild_pipe_state() {
     }
     for (index, descriptor) in descriptors.into_iter().enumerate() {
         let slot = ((read_u32(descriptor + 0x20) & 0x07ff_ffff) >> 24) as u8;
-        crate::tx::pipes().reset(index as u8, slot, descriptor as u32);
+        pipes.reset(index as u8, slot, descriptor as u32);
     }
     write_u32(crate::platform::mac_register(0x0e8c), 0xbf);
     let list = packet_ram::automatic_response_list().start;
@@ -908,8 +908,8 @@ fn rebuild_pipe_state() {
 /// be prepared for hardware ownership.
 ///
 /// Packet DMA and the four hardware pipe blocks must already be initialized.
-pub fn initialize_tx_pipe_state() {
-    rebuild_pipe_state();
+pub fn initialize_tx_pipe_state(engine: &crate::tx::TxEngine) {
+    rebuild_pipe_state(engine.pipes());
     // Vendor packet-controller startup publishes both global retry timing
     // terms. The second survives retained startup on this target, while the
     // first otherwise remains zero and shortens every retry by 18 us.
@@ -965,7 +965,10 @@ fn build_tbtt(pointer: usize) {
 /// Uninterrupted hardware and shared-state setup inspired by vendor `0x0000014c`.
 ///
 /// Packet DMA and the MAC clock domain must already be initialized.
-pub fn initialize_startup_state(max_polls: u32) -> Result<(), MacStartupError> {
+pub fn initialize_startup_state(
+    engine: &crate::tx::TxEngine,
+    max_polls: u32,
+) -> Result<(), MacStartupError> {
     // 0x14e -> 0x7e50: stop packet DMA and wait for bit 23 to clear.
     use crate::platform::RxDmaControl::{ACTIVE, ENABLE};
     let dma = crate::platform::rx_dma();
@@ -1040,7 +1043,7 @@ pub fn initialize_startup_state(max_polls: u32) -> Result<(), MacStartupError> {
 
     low_mac.receive_state.set(ReceiverState::Off);
 
-    crate::tx::pipes().reset_control();
+    engine.pipes().reset_control();
     Ok(())
 }
 

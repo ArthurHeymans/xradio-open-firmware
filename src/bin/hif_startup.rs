@@ -216,12 +216,12 @@ fn main() -> ! {
     {
         initialize_mac_software_state();
         initialize_mac_core_mode0();
-        if let Err(_error) = mac::initialize_startup_state(1_000_000) {
+        if let Err(_error) = mac::initialize_startup_state(tx_engine, 1_000_000) {
             loop {
                 core::hint::spin_loop();
             }
         }
-        mac::initialize_tx_pipe_state();
+        mac::initialize_tx_pipe_state(tx_engine);
     }
     // Vendor `0xc80` is the final hardware-visible step before `0x158fc`.
     enable_packet_controller();

@@ -102,6 +102,7 @@ pub(crate) struct MacTx {
     pub(crate) aggregates: aggregate::Aggregates,
     #[cfg(target_arch = "arm")]
     pub(crate) pas: PasRing,
+    pub(crate) pipes: Pipes,
 }
 
 impl MacTx {
@@ -120,6 +121,7 @@ impl MacTx {
             aggregates: aggregate::Aggregates::new(),
             #[cfg(target_arch = "arm")]
             pas: PasRing::new(),
+            pipes: Pipes::new(),
         }
     }
 }
@@ -166,6 +168,11 @@ impl TxEngine {
     #[cfg(target_arch = "arm")]
     pub fn tbtt_events(&self) -> u32 {
         self.mac.tbtt_events.get()
+    }
+
+    /// The four MAC TX pipes, for hardware startup initialization.
+    pub(crate) fn pipes(&self) -> &Pipes {
+        &self.mac.pipes
     }
 
     pub const fn new() -> Self {

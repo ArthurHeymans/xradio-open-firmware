@@ -52,9 +52,9 @@ impl PreparedProbePublication {
         mac: &MacTx,
         backend: &mut SingleProbeMacBackend,
     ) -> Result<PublishedProbePublication, ProbeBuildError> {
-        let pipes = pipes();
+        let pipes = &mac.pipes;
         if !single_frame_slot_matches(pipes.pipe(self.pipe).slot(self.slot), self.context) {
-            let cancellation = self.cancel();
+            let cancellation = self.cancel(pipes);
             return Err(cancellation
                 .err()
                 .unwrap_or(ProbeBuildError::UnsupportedPublicationShape));
@@ -67,7 +67,7 @@ impl PreparedProbePublication {
         };
 
         if !backend.register_publication(BatchPosition::Only, self.context, self.pipe, self.slot) {
-            let cancellation = self.cancel();
+            let cancellation = self.cancel(pipes);
             return Err(cancellation
                 .err()
                 .unwrap_or(ProbeBuildError::InvalidContextPointer));
@@ -76,7 +76,7 @@ impl PreparedProbePublication {
             start_phy_operation_1();
         }
         if pipes.pipe(self.pipe).hardware_ring(self.pipe).is_none() {
-            let cancellation = self.cancel();
+            let cancellation = self.cancel(pipes);
             return Err(cancellation
                 .err()
                 .unwrap_or(ProbeBuildError::PipeStateUnavailable));
@@ -102,8 +102,8 @@ impl PreparedProbePublication {
     }
 
     /// Cancels a reservation that has not been transferred to hardware.
-    pub fn cancel(self) -> Result<(), ProbeBuildError> {
-        let slot = pipes().pipe(self.pipe).slot(self.slot);
+    pub(crate) fn cancel(self, pipes: &Pipes) -> Result<(), ProbeBuildError> {
+        let slot = pipes.pipe(self.pipe).slot(self.slot);
         if slot.frame.get() != Some(self.context) {
             return Err(ProbeBuildError::PipeSlotOwnershipMismatch);
         }
@@ -197,7 +197,9 @@ pub fn prepare_probe_context(
 /// # Safety
 /// The retained template storage and the selected TX pipe must be exclusively
 /// owned by the firmware runtime.
-pub fn prepare_probe_publication(
+#[cfg(target_arch = "arm")]
+pub(crate) fn prepare_probe_publication(
+    mac: &MacTx,
     scratch: &mut PreparedProbe,
     template: Option<&[u8]>,
     ssid: &[u8],
@@ -206,10 +208,12 @@ pub fn prepare_probe_publication(
 ) -> Result<PreparedProbePublication, ProbeBuildError> {
     let probe = prepare_probe_into(scratch, template, ssid, channel)?;
     let context = prepare_probe_context(probe, if_id)?;
-    prepare_context_publication(context)
+    prepare_context_publication(mac, context)
 }
 
+#[cfg(target_arch = "arm")]
 pub(crate) fn prepare_context_publication(
+    mac: &MacTx,
     id: ContextId,
 ) -> Result<PreparedProbePublication, ProbeBuildError> {
     let context = id.get();
@@ -218,7 +222,7 @@ pub(crate) fn prepare_context_publication(
         contexts().free(id);
         return Err(ProbeBuildError::PipeStateUnavailable);
     };
-    let record = pipes().pipe(pipe);
+    let record = mac.pipes.pipe(pipe);
     if record.hardware_ring(pipe).is_none() {
         contexts().free(id);
         return Err(ProbeBuildError::PipeStateUnavailable);
@@ -327,6 +331,7 @@ fn apply_host_request(
 /// currently own the shared context/pipe backend.
 #[cfg(target_arch = "arm")]
 pub(crate) fn prepare_legacy_control_publication(
+    mac: &MacTx,
     scratch: &mut PreparedProbe,
     crypto: &mut crate::crypto::Crypto,
     request: &crate::wsm::TxRequest<'_>,
@@ -355,18 +360,19 @@ pub(crate) fn prepare_legacy_control_publication(
         contexts().free(id);
         return Err(error);
     }
-    prepare_context_publication(id)
+    prepare_context_publication(mac, id)
 }
 
 #[cfg(target_arch = "arm")]
 pub(crate) fn prepare_host_management_publication(
+    mac: &MacTx,
     scratch: &mut PreparedProbe,
     crypto: &mut crate::crypto::Crypto,
     request: &crate::wsm::TxRequest<'_>,
     if_id: u8,
 ) -> Result<PreparedProbePublication, ProbeBuildError> {
     if request.is_unicast_management() || request.is_unicast_eapol() {
-        return prepare_legacy_control_publication(scratch, crypto, request, if_id);
+        return prepare_legacy_control_publication(mac, scratch, crypto, request, if_id);
     }
     if if_id > 1 || !crate::vif::is_active(if_id) {
         return Err(ProbeBuildError::InvalidInterface);
@@ -403,7 +409,7 @@ pub(crate) fn prepare_host_management_publication(
         contexts().free(id);
         return Err(error);
     }
-    prepare_context_publication(id)
+    prepare_context_publication(mac, id)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -487,10 +493,10 @@ pub fn service_active_probe(
         let context = completion.context;
         let status = completion.status;
         if context != published.context {
-            terminal_probe_backend_fault(published.pipe);
+            terminal_probe_backend_fault(&engine.mac.pipes, published.pipe);
         }
         let Some(opportunity) = runtime.opportunity.take() else {
-            terminal_probe_backend_fault(published.pipe);
+            terminal_probe_backend_fault(&engine.mac.pipes, published.pipe);
         };
         runtime.published = None;
         runtime.completed_count = runtime.completed_count.saturating_add(1);
@@ -509,6 +515,7 @@ pub fn service_active_probe(
     };
 
     let prepared = match prepare_probe_publication(
+        &engine.mac,
         &mut engine.scratch,
         template,
         ssid,
@@ -600,7 +607,7 @@ pub fn service_host_management_tx(
         let context = completion.context;
         let completion_status = completion.status;
         if context != published.context {
-            terminal_probe_backend_fault(published.pipe);
+            terminal_probe_backend_fault(&engine.mac.pipes, published.pipe);
         }
         runtime.host_published = None;
         let status = wsm_status_from_internal(completion_status);
@@ -629,16 +636,21 @@ pub fn service_host_management_tx(
             error: ProbeBuildError::PipeSlotBusy,
         };
     }
-    let prepared =
-        match prepare_host_management_publication(&mut engine.scratch, crypto, request, if_id) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                return HostManagementTxReport::Failed {
-                    packet_id: request.packet_id,
-                    error,
-                };
-            }
-        };
+    let prepared = match prepare_host_management_publication(
+        &engine.mac,
+        &mut engine.scratch,
+        crypto,
+        request,
+        if_id,
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return HostManagementTxReport::Failed {
+                packet_id: request.packet_id,
+                error,
+            };
+        }
+    };
     let published = match prepared.publish(&engine.mac, &mut runtime.backend) {
         Ok(published) => published,
         Err(error) => {
@@ -776,12 +788,12 @@ pub fn probe_runtime_quiescent(engine: &TxEngine) -> bool {
         && contexts().internal_in_use() == 0
         && contexts().active_pas.get() == 0
         && engine.mac.completions.is_empty()
-        && pipes().active_tx.get() == 0
+        && engine.mac.pipes.active_tx.get() == 0
 }
 
 #[cfg(target_arch = "arm")]
-pub fn fatal_scan_stop_timeout() -> ! {
-    terminal_probe_backend_fault(0)
+pub fn fatal_scan_stop_timeout(engine: &TxEngine) -> ! {
+    terminal_probe_backend_fault(&engine.mac.pipes, 0)
 }
 
 #[cfg(target_arch = "arm")]

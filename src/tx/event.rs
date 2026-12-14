@@ -167,14 +167,18 @@ pub(crate) fn read_cpsr() -> u32 {
 /// The caller must own the destructive MAC event consumer. This function never
 /// returns and the record may only be reused after a full firmware reset.
 #[cfg(target_arch = "arm")]
-pub fn enter_mac_fatal_quiescence(event: MacEvent, saved_scheduler_word: SchedulerWord) -> ! {
+pub(crate) fn enter_mac_fatal_quiescence(
+    pipes: &Pipes,
+    event: MacEvent,
+    saved_scheduler_word: SchedulerWord,
+) -> ! {
     let cpsr = read_cpsr();
     let record = MAC_FATAL_POSTMORTEM.get();
     unsafe { core::ptr::addr_of_mut!((*record).valid).write_volatile(0) };
     unsafe {
         capture_mac_fatal_postmortem(
             &mut Mmio,
-            pipes(),
+            pipes,
             event,
             saved_scheduler_word,
             cpsr,
@@ -193,7 +197,7 @@ pub fn enter_mac_fatal_quiescence(event: MacEvent, saved_scheduler_word: Schedul
         let postmortem = &*record;
         let pipe = postmortem.current_pipe_record as u8 & 3;
         let slot = postmortem.current_slot as u8 & 3;
-        let record = pipes().pipe(pipe);
+        let record = pipes.pipe(pipe);
         let command = packet_ram::tx_command(usize::from(pipe), usize::from(slot));
         let hardware_ring = record.hardware_ring(pipe);
         let ring_word = hardware_ring
@@ -256,7 +260,7 @@ pub fn enter_mac_fatal_quiescence(event: MacEvent, saved_scheduler_word: Schedul
 /// exclusively owned by the caller.
 #[cfg(target_arch = "arm")]
 pub(crate) fn service_txp_pipe_tx_status(mac: &MacTx, status: u8) {
-    let pipes = pipes();
+    let pipes = &mac.pipes;
     let pipe_index = pipes.latched.get() & 3;
     let pipe = pipes.pipe(pipe_index);
     let current = pipe.current.get();
@@ -322,7 +326,7 @@ pub(crate) fn service_tx_status(
     saved_scheduler_word: SchedulerWord,
 ) {
     {
-        let pipe = pipes().latched.get() & 3;
+        let pipe = mac.pipes.latched.get() & 3;
         let pending_mask = saved_scheduler_word.raw() & (0x100_u32 << pipe);
         if pending_mask != 0 && matches!(status, 4 | 0x19) {
             service_tx_retry(mac, backend, pending_mask);
@@ -336,7 +340,7 @@ pub(crate) fn service_tx_status(
             return;
         }
 
-        let record = pipes().pipe(pipe);
+        let record = mac.pipes.pipe(pipe);
         if record.state.get() != PipeState::Armed
             || record.current_slot().expected_status.get() == status
         {
@@ -360,7 +364,7 @@ pub(crate) fn service_pipe_phase(
     {
         let pipe = event.pipe_index();
         if let Some(pipe) = pipe {
-            pipes().latched.set(pipe);
+            mac.pipes.latched.set(pipe);
         }
         match event.phase {
             2 => match pipe {
@@ -409,7 +413,7 @@ pub(crate) fn service_mac_event(mac: &MacTx, backend: &mut SingleProbeMacBackend
             SchedulerWord::new(0)
         };
         if event.pipe_service_marker && saved.raw() & 0x0000_f0ff != 0 {
-            execute_mac_pipe_service(&mut Mmio, pipes(), saved, |descriptor, frame| {
+            execute_mac_pipe_service(&mut Mmio, &mac.pipes, saved, |descriptor, frame| {
                 backend.program_random_backoff(&mac.retry_random, descriptor, frame)
             });
         }
@@ -425,7 +429,7 @@ pub(crate) fn service_mac_event(mac: &MacTx, backend: &mut SingleProbeMacBackend
 }
 
 #[cfg(target_arch = "arm")]
-pub(crate) fn terminal_probe_backend_fault(pipe: u8) -> ! {
+pub(crate) fn terminal_probe_backend_fault(pipes: &Pipes, pipe: u8) -> ! {
     let event = MacEvent {
         raw: (1 << 30) | (u32::from(pipe & 3) << 18),
         event_type: 0,
@@ -440,7 +444,7 @@ pub(crate) fn terminal_probe_backend_fault(pipe: u8) -> ! {
         sideband_marker: false,
     };
     let saved = capture_pipe_scheduler_word(&mut Mmio);
-    enter_mac_fatal_quiescence(event, saved)
+    enter_mac_fatal_quiescence(pipes, event, saved)
 }
 
 /// Bounded destructive MAC event FIFO loop (`mac_irq_handler`, `0x9eb4`).
@@ -541,7 +545,7 @@ pub fn start_phy_operation_1() {
 /// Pipe TX success (`0x9cdc`): the MAC finished the current slot.
 #[cfg(target_arch = "arm")]
 pub(crate) fn service_pipe_tx_success(mac: &MacTx, pipe_index: u8) {
-    let pipes = pipes();
+    let pipes = &mac.pipes;
     let pipe = pipes.pipe(pipe_index);
     let current = pipe.current.get();
     let slot = pipe.slot(current);
@@ -616,7 +620,7 @@ pub(crate) fn service_pipe_tx_success(mac: &MacTx, pipe_index: u8) {
 #[cfg(target_arch = "arm")]
 pub(crate) fn service_pipe_tx_start(mac: &MacTx, pipe: u8) {
     {
-        let pipes = pipes();
+        let pipes = &mac.pipes;
         let record = pipes.pipe(pipe);
         let current = record.current.get();
         if record.state.get() == PipeState::Idle {

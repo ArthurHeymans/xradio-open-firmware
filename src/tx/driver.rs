@@ -715,7 +715,7 @@ impl HostTxDriver {
             crate::halt_always!();
         };
         {
-            tx::finalize_staged_host_class0_pipe(pipe, first_slot, last_slot);
+            tx::finalize_staged_host_class0_pipe(engine, pipe, first_slot, last_slot);
         }
         for position in 0..member_count {
             let Some(member) = published[position].take() else {

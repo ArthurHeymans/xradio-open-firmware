@@ -280,7 +280,7 @@ impl Scan {
             Stop::DrainRx { deadline } => {
                 if !crate::phy::scan_stop_rx_hardware_drained() {
                     if (crate::platform::timer_now().wrapping_sub(deadline) as i32) >= 0 {
-                        crate::tx::fatal_scan_stop_timeout();
+                        crate::tx::fatal_scan_stop_timeout(engine);
                     }
                     return Some(stop);
                 }

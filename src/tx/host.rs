@@ -14,7 +14,6 @@ use super::hw::{read_u8, read_u16, write_u8, write_u16, write_u32};
 use super::{
     ACCESS_CATEGORY_TO_QUEUE, CLASS_HOST, NO_AGGREGATE, PipeState, Protection,
     QUEUE_TO_ACCESS_CATEGORY, STATUS_PENDING, SlotImage, contexts, emit_protection_descriptor,
-    pipes,
 };
 use super::{ContextId, TxFlags};
 #[cfg(target_arch = "arm")]
@@ -897,12 +896,14 @@ impl HostSchedulerReservation {
             return false;
         }
         self.context.get().flags.set(self.original_flags);
-        pipes()
+        engine
+            .mac
+            .pipes
             .pipe(self.pipe)
             .slot(self.slot)
             .restore(self.original_slot);
         if let Some((slot, image)) = self.original_prefix {
-            pipes().pipe(self.pipe).slot(slot).restore(image);
+            engine.mac.pipes.pipe(self.pipe).slot(slot).restore(image);
         }
         if !engine.mac.pas.push_front(self.context) {
             release_pas_accounting();
@@ -1021,7 +1022,7 @@ fn reserve_non_aggregate_scheduler_at(
     let decision = non_aggregate_scheduler_decision(NonAggregateSchedulerInput {
         expired: pas_submission_expired(context.submit_timer.get(), crate::platform::timer_now()),
         pipe,
-        idle_pipe_mask: idle_pipe_mask(),
+        idle_pipe_mask: idle_pipe_mask(&engine.mac.pipes),
         ring_contains_frame: ring_position.is_some(),
     });
     match decision {
@@ -1043,7 +1044,7 @@ fn reserve_non_aggregate_scheduler_at(
         }
         slot & 3
     } else {
-        pipes().pipe(pipe).producer.get() & 3
+        engine.mac.pipes.pipe(pipe).producer.get() & 3
     };
     let protected = context.protection.get();
     if protected.is_some() && batch.is_some() {
@@ -1055,7 +1056,7 @@ fn reserve_non_aggregate_scheduler_at(
     } else {
         slot
     };
-    let record = pipes().pipe(pipe);
+    let record = engine.mac.pipes.pipe(pipe);
     if record.slot(slot).frame.get().is_some()
         || prefix_slot.is_some_and(|prefix| record.slot(prefix).frame.get().is_some())
     {
@@ -1118,9 +1119,9 @@ fn reserve_non_aggregate_scheduler_at(
 
 /// Pipes that are not armed, as a bit mask.
 #[cfg(target_arch = "arm")]
-fn idle_pipe_mask() -> u8 {
+fn idle_pipe_mask(pipes: &super::Pipes) -> u8 {
     (0..4_u8)
-        .filter(|&pipe| pipes().pipe(pipe).state.get() == PipeState::Idle)
+        .filter(|&pipe| pipes.pipe(pipe).state.get() == PipeState::Idle)
         .fold(0, |mask, pipe| mask | (1 << pipe))
 }
 

@@ -105,7 +105,7 @@ pub fn publish_aggregate(
     {
         return Err(ProbeBuildError::UnsupportedPublicationShape);
     }
-    let pipe_record = pipes().pipe(pipe);
+    let pipe_record = engine.mac.pipes.pipe(pipe);
     if pipe_record.hardware_ring(pipe).is_none() || pipe_record.state.get() != PipeState::Idle {
         return Err(ProbeBuildError::PipeStateUnavailable);
     }
@@ -288,7 +288,7 @@ pub(crate) fn complete_aggregate_slot(mac: &MacTx, live: LiveTxSlot, status: u16
         crate::halt_always!();
     };
     record.slot.set(None);
-    let pipes = pipes();
+    let pipes = &mac.pipes;
     pipes.pipe(live.pipe).slot(live.slot).frame.set(None);
     pipes.active_tx.set(pipes.active_tx.get().wrapping_sub(1));
     let Some(mut reply) = record.reply.get() else {
