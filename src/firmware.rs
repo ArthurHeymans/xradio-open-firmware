@@ -23,9 +23,10 @@ use crate::radio::Radio;
 use crate::scan::Scan;
 use crate::tx::HostTxDriver;
 use crate::wsm::{
-    encode_join_complete_indication, encode_multi_tx_confirm_header,
-    encode_scan_complete_indication, encode_set_pm_complete_indication,
-    encode_switch_channel_indication, encode_tx_confirm, encode_tx_confirm_entry,
+    TxConfirmation, encode_debug_event, encode_join_complete_indication,
+    encode_multi_tx_confirm_header, encode_scan_complete_indication,
+    encode_set_pm_complete_indication, encode_switch_channel_indication, encode_tx_confirm,
+    encode_tx_confirm_entry,
 };
 use crate::{beacon_loss, command, scan, tx, vif};
 
@@ -463,18 +464,14 @@ impl Firmware {
             && !host_request_waiting
             && self
                 .transport
-                .publish_with(|output| command::encode_debug_event(event.event_id(), 0, output))
+                .publish_with(|output| encode_debug_event(event.event_id(), 0, output))
         {
             self.beacons.reported();
         }
         if let Some(average) = self.beacons.signal.unreported()
             && !host_request_waiting
             && self.transport.publish_with(|output| {
-                command::encode_debug_event(
-                    crate::signal::EVENT_RCPI_RSSI,
-                    u32::from(average),
-                    output,
-                )
+                encode_debug_event(crate::signal::EVENT_RCPI_RSSI, u32::from(average), output)
             })
         {
             self.beacons.signal.reported();
@@ -508,10 +505,7 @@ impl Firmware {
             && self.transport.publish_with(|output| {
                 encode_tx_confirm(
                     self.configuration.tx_confirm_format(),
-                    packet_id,
-                    status,
-                    tx_rate,
-                    ack_failures,
+                    TxConfirmation::simple(packet_id, status, tx_rate, ack_failures),
                     output,
                 )
                 .ok()
@@ -556,12 +550,14 @@ impl Firmware {
                     };
                     if encode_tx_confirm_entry(
                         format,
-                        confirmation.packet_id,
-                        confirmation.status,
-                        confirmation.tx_rate,
-                        confirmation.ack_failures,
-                        confirmation.flags,
-                        confirmation.rate_try,
+                        TxConfirmation {
+                            packet_id: confirmation.packet_id,
+                            status: confirmation.status,
+                            tx_rate: confirmation.tx_rate,
+                            ack_failures: confirmation.ack_failures,
+                            flags: confirmation.flags,
+                            rate_try: confirmation.rate_try,
+                        },
                         8 + index * format.entry_len(),
                         output,
                     )

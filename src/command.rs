@@ -13,9 +13,10 @@ use crate::scan;
 use crate::tx;
 use crate::vif;
 use crate::wsm::{
-    ConfigurationRequest, Request, STATUS_FAILURE, StartMode, TxConfirmFormat, TxPowerRange,
-    TxRequest, encode_configuration_response, encode_join_response, encode_read_mib_data_response,
-    encode_read_mib_response, encode_status_response, encode_tx_confirm,
+    ConfigurationRequest, Request, STATUS_FAILURE, StartMode, TxConfirmFormat, TxConfirmation,
+    TxPowerRange, TxRequest, encode_configuration_response, encode_join_response,
+    encode_read_mib_data_response, encode_read_mib_response, encode_status_response,
+    encode_tx_confirm,
 };
 
 use crate::key_change;
@@ -26,17 +27,6 @@ pub(crate) fn key_change_pending(firmware: &crate::firmware::Firmware) -> bool {
         .held_request
         .as_ref()
         .is_some_and(|held| key_change::is_key_change(held.request.id))
-}
-
-pub fn encode_debug_event(event_id: u32, data: u32, output: &mut [u8]) -> Option<usize> {
-    if output.len() < 12 {
-        return None;
-    }
-    output[..2].copy_from_slice(&12_u16.to_le_bytes());
-    output[2..4].copy_from_slice(&0x0805_u16.to_le_bytes());
-    output[4..8].copy_from_slice(&event_id.to_le_bytes());
-    output[8..12].copy_from_slice(&data.to_le_bytes());
-    Some(12)
 }
 
 fn service_management_request(
@@ -56,12 +46,18 @@ fn service_management_request(
             *publish_response = false;
             Ok(0)
         }
-        tx::HostManagementTxReport::Failed { packet_id, .. } => {
-            encode_tx_confirm(format, packet_id, STATUS_FAILURE, 0, 0, output)
-        }
+        tx::HostManagementTxReport::Failed { packet_id, .. } => encode_tx_confirm(
+            format,
+            TxConfirmation::simple(packet_id, STATUS_FAILURE, 0, 0),
+            output,
+        ),
         _ => {
             *publish_response = false;
-            encode_tx_confirm(format, 0, STATUS_FAILURE, 0, 0, output)
+            encode_tx_confirm(
+                format,
+                TxConfirmation::simple(0, STATUS_FAILURE, 0, 0),
+                output,
+            )
         }
     }
 }
@@ -485,15 +481,16 @@ fn dispatch_single_request(
                         admitted_data_tx = true;
                         Ok(0)
                     } else {
-                        encode_tx_confirm(confirm_format, packet_id, STATUS_FAILURE, 0, 0, output)
+                        encode_tx_confirm(
+                            confirm_format,
+                            TxConfirmation::simple(packet_id, STATUS_FAILURE, 0, 0),
+                            output,
+                        )
                     }
                 } else if !host_tx_driver.management_runtime_available() {
                     encode_tx_confirm(
                         confirm_format,
-                        tx_request.packet_id,
-                        STATUS_FAILURE,
-                        0,
-                        0,
+                        TxConfirmation::simple(tx_request.packet_id, STATUS_FAILURE, 0, 0),
                         output,
                     )
                 } else {
@@ -520,7 +517,11 @@ fn dispatch_single_request(
                     .get(..4)
                     .map(|value| u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
                     .unwrap_or(0);
-                encode_tx_confirm(confirm_format, packet_id, STATUS_FAILURE, 0, 0, output)
+                encode_tx_confirm(
+                    confirm_format,
+                    TxConfirmation::simple(packet_id, STATUS_FAILURE, 0, 0),
+                    output,
+                )
             }
             // Do not report success for commands whose state effects are not
             // implemented. A complete status word lets cw1200 fail the

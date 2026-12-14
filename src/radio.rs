@@ -160,10 +160,6 @@ pub struct PendingIndication {
     key_epoch: Option<RxKeyEpoch>,
 }
 
-fn receive_indication_id(if_id: u8) -> u16 {
-    0x0804 | (u16::from(if_id.min(2)) << 6)
-}
-
 fn scan_frame_flags(frame_control: u16) -> Option<u32> {
     match frame_control & 0x00fc {
         0x0080 => Some(1 << 7),
@@ -573,19 +569,23 @@ fn write_indication_header(
     flags: u32,
 ) {
     let message = frame_address - WSM_RX_HEADROOM;
+    // XR819 trailer channel metadata includes PHY status bits (for example
+    // channel 11 appears as 0x010b). CW1200 WSM requires the plain channel
+    // number, which is authoritative from the active scan request.
+    let words = crate::wsm::receive_indication_header_words(
+        if_id,
+        message_length as u16,
+        channel,
+        rx_rate,
+        rcpi,
+        flags,
+    );
     // SAFETY: the headroom is the last 16 octets of the claimed slot's own
     // header in packet RAM, which nothing else reads until the host does.
-    unsafe {
-        (message as *mut u16).write_volatile(message_length as u16);
-        ((message + 2) as *mut u16).write_volatile(receive_indication_id(if_id));
-        ((message + 4) as *mut u32).write_volatile(0);
-        // XR819 trailer channel metadata includes PHY status bits (for example
-        // channel 11 appears as 0x010b). CW1200 WSM requires the plain channel
-        // number, which is authoritative from the active scan request.
-        ((message + 8) as *mut u16).write_volatile(channel);
-        ((message + 10) as *mut u8).write_volatile(rx_rate);
-        ((message + 11) as *mut u8).write_volatile(rcpi);
-        ((message + 12) as *mut u32).write_volatile(flags);
+    for (index, word) in words.into_iter().enumerate() {
+        unsafe {
+            ((message + index * 4) as *mut u32).write_volatile(word);
+        }
     }
 }
 
@@ -1816,9 +1816,9 @@ mod tests {
 
     #[test]
     fn receive_indication_preserves_xr819_interface_bits() {
-        assert_eq!(receive_indication_id(0), 0x0804);
-        assert_eq!(receive_indication_id(1), 0x0844);
-        assert_eq!(receive_indication_id(2), 0x0884);
+        assert_eq!(crate::wsm::receive_indication_id(0), 0x0804);
+        assert_eq!(crate::wsm::receive_indication_id(1), 0x0844);
+        assert_eq!(crate::wsm::receive_indication_id(2), 0x0884);
     }
 
     #[test]
