@@ -50,6 +50,7 @@ const FAST: &[&[&str]] = &[
     &[
         "clippy",
         "--locked",
+        "--release",
         "-p",
         "xr819-firmware",
         "--features",
@@ -67,6 +68,7 @@ const FAST: &[&[&str]] = &[
     &[
         "clippy",
         "--locked",
+        "--release",
         "-p",
         "xr819-firmware",
         "--features",
