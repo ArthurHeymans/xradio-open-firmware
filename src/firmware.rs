@@ -55,6 +55,7 @@ struct ManagementConfirmation {
 struct ManagementPermit<'a> {
     firmware: &'a mut Firmware,
     if_id: u8,
+    now: u32,
 }
 
 /// The firmware after startup: the HIF transport, the TX engine and the
@@ -78,8 +79,7 @@ pub struct Firmware {
     /// when it arrived.
     pub(crate) held_request: Option<command::HeldRequest>,
     last_watchdog_tick: u32,
-    watchdog_timer_countdown: u8,
-    /// Timer value of the latest watchdog sample.
+    /// Timer value sampled once at the start of the current pass.
     now: u32,
 }
 
@@ -111,7 +111,6 @@ impl Firmware {
             power_save: crate::power_save::StationPowerSave::new(),
             pending_tx_confirmation: None,
             last_watchdog_tick: 0,
-            watchdog_timer_countdown: 0,
             now: 0,
             held_request: None,
         }
@@ -121,21 +120,21 @@ impl Firmware {
         // SAFETY: the IRQ handler touches only the interrupt records, which
         // every user reads in a critical section.
         unsafe { aarch32_cpu::interrupt::enable() };
+        let mut last_activity = self.activity();
         let mut last_progress = crate::platform::timer_now();
         loop {
-            let before = self.activity();
             self.pass();
-            let now = crate::platform::timer_now();
-            if self.activity() != before {
+            let now = self.now;
+            let activity = self.activity();
+            if activity != last_activity {
                 last_progress = now;
             } else if now.wrapping_sub(last_progress) >= LINGER_US {
                 let budget = self.sleep_budget(now);
                 if budget != 0 {
                     crate::platform::wait_for_event(budget);
-                    // Read the clock in the next pass.
-                    self.watchdog_timer_countdown = 0;
                 }
             }
+            last_activity = activity;
         }
     }
 
@@ -210,6 +209,7 @@ impl Firmware {
     }
 
     fn pass(&mut self) {
+        self.now = crate::platform::timer_now();
         let _ = service_masked_packet_dma_interrupt();
         let _ = self.transport.service_interrupt();
         self.wake_receiver_if_needed();
@@ -218,7 +218,7 @@ impl Firmware {
         // off the request ring. Keep the next free reply's worth of capacity
         // for them instead of letting asynchronous output take it first.
         let host_request_waiting = self.held_request.is_some() || self.transport.request_pending();
-        self.service_tx();
+        self.service_tx(self.now);
         self.publish_indications(host_request_waiting);
         self.publish_tx_confirmations(host_request_waiting);
         self.service_scan(host_request_waiting);
@@ -226,7 +226,7 @@ impl Firmware {
         // Not with the receiver dozing: a scan would start from a halted
         // PHY, and a frame would go out unheard. The next pass wakes it.
         if self.power_save.receiver() == crate::power_save::Receiver::On {
-            self.service_command();
+            self.service_command(self.now);
         }
         self.ap.service(self.configuration);
         // Start encrypting what the command lane admitted.
@@ -241,7 +241,7 @@ impl Firmware {
     /// receiver would stay on until the next beacon.
     fn wake_receiver_if_needed(&mut self) {
         if let crate::power_save::Receiver::Dozing { .. } = self.power_save.receiver() {
-            let now = crate::platform::timer_now();
+            let now = self.now;
             if self.power_save.wants_receiver(now)
                 || self.transport.request_pending()
                 || !self.lanes_settled()
@@ -266,7 +266,7 @@ impl Firmware {
         {
             return;
         }
-        let now = crate::platform::timer_now();
+        let now = self.now;
         if let Some(wake_at) = self.power_save.doze_until(now, self.beacons.wake_in(now)) {
             #[cfg(target_arch = "arm")]
             if crate::phy::doze_receiver() {
@@ -283,30 +283,23 @@ impl Firmware {
         // delivering statuses for a wedged pipe.
         #[cfg(target_arch = "arm")]
         {
-            let (next_countdown, sample_timer) =
-                tx::advance_watchdog_timer_divider(self.watchdog_timer_countdown);
-            self.watchdog_timer_countdown = next_countdown;
-            if sample_timer {
-                let now = crate::platform::timer_now();
-                self.now = now;
-                // The vendor-shaped five-tick expiry takes about one second. A
-                // stuck pipe remains armed during that window and blocks every
-                // new reservation for the pipe. Retirement cannot help because
-                // it only runs from a delivered status.
-                if now.wrapping_sub(self.last_watchdog_tick) >= WATCHDOG_PERIOD_US {
-                    self.last_watchdog_tick = now;
-                    tx::service_pipe_watchdog_tick();
-                }
-                tx::service_response_timeouts(now);
+            let now = self.now;
+            // The vendor-shaped five-tick expiry takes about one second. A
+            // stuck pipe remains armed during that window and blocks every
+            // new reservation for the pipe. Retirement cannot help because
+            // it only runs from a delivered status.
+            if now.wrapping_sub(self.last_watchdog_tick) >= WATCHDOG_PERIOD_US {
+                self.last_watchdog_tick = now;
+                tx::service_pipe_watchdog_tick();
             }
+            tx::service_response_timeouts(now);
         }
     }
 
-    fn service_tx(&mut self) {
+    fn service_tx(&mut self, now: u32) {
         // A firmware BlockAck frame (ADDBA request, BlockAckReq) holds back new
         // data batches until the MAC has no data frame, then goes out through
         // the management publisher.
-        let now = crate::platform::timer_now();
         let key_change_pending = command::key_change_pending(self);
         let block_ack_waiting = !key_change_pending
             && vif::active_interface().is_some()
@@ -336,7 +329,7 @@ impl Firmware {
                 ack_failures,
             } = tx::service_host_management_tx(self.tx_engine, self.crypto, None, 32)
         {
-            let completed_at = crate::platform::timer_now();
+            let completed_at = now;
             match owner {
                 tx::ManagementOwner::BlockAck => self.tx_engine.ba.completed(completed_at),
                 tx::ManagementOwner::PowerSave => {
@@ -366,6 +359,7 @@ impl Firmware {
             ManagementPermit {
                 firmware: self,
                 if_id,
+                now,
             }
             .publish();
         }
@@ -374,7 +368,11 @@ impl Firmware {
 
 impl ManagementPermit<'_> {
     fn publish(self) {
-        let Self { firmware, if_id } = self;
+        let Self {
+            firmware,
+            if_id,
+            now,
+        } = self;
         // Recompute after servicing completions. A cached answer can send
         // the just-completed frame twice.
         if let Some((link, frame)) = firmware
@@ -382,12 +380,9 @@ impl ManagementPermit<'_> {
             .block_ack_response()
             .map(|frame| (0, frame))
             .or_else(|| {
-                firmware
-                    .tx_engine
-                    .ba
-                    .outgoing_with(crate::platform::timer_now(), |link, tid, ssn| {
-                        firmware.host_tx_driver.bar_ready(link, tid, ssn)
-                    })
+                firmware.tx_engine.ba.outgoing_with(now, |link, tid, ssn| {
+                    firmware.host_tx_driver.bar_ready(link, tid, ssn)
+                })
             })
         {
             let tid = frame.tid();
@@ -418,7 +413,7 @@ impl ManagementPermit<'_> {
                 other => other,
             };
             let sessions = firmware.tx_engine.ba.link(link);
-            let sent_at = crate::platform::timer_now();
+            let sent_at = now;
             match tracked {
                 // Answering the peer: nothing to track once it is out.
                 tx::ba::Outgoing::AddbaResponse { .. } => firmware.radio.block_ack_response_sent(),
@@ -430,10 +425,7 @@ impl ManagementPermit<'_> {
                 // Unsendable: drop it rather than hold data back forever.
                 _ => sessions.sent(tracked, sent_at),
             }
-        } else if let Some(pm) = firmware.power_save.outgoing(crate::platform::timer_now()) {
-            // Not `self.now`, the watchdog's sample: traffic is timed with
-            // the timer itself, and an older `now` reads as a long idle.
-            let now = crate::platform::timer_now();
+        } else if let Some(pm) = firmware.power_save.outgoing(now) {
             if tx::publish_power_save_null(firmware.tx_engine, firmware.crypto, if_id, pm) {
                 firmware.power_save.published(now);
             } else {
@@ -709,7 +701,7 @@ impl Firmware {
         }
     }
 
-    fn service_command(&mut self) {
+    fn service_command(&mut self, now: u32) {
         // Vendor `hif_rx_process()` dispatches exactly one completed request
         // per invocation, then reschedules itself if another descriptor is
         // already ready. Keep that cooperative boundary instead of batching
@@ -726,6 +718,6 @@ impl Firmware {
         // which is why it can discard unmatched statuses and lean on the
         // watchdog. The management publisher this gate was protecting is
         // already gated separately where it is serviced.
-        crate::command::service_one(self);
+        crate::command::service_one(self, now);
     }
 }

@@ -201,19 +201,6 @@ fn matching_status_still_uses_the_vendor_plan() {
 }
 
 #[test]
-fn watchdog_timer_divider_samples_once_per_sixteen_passes() {
-    let mut countdown = 0;
-    let mut samples = 0;
-    for _ in 0..64 {
-        let (next, due) = advance_watchdog_timer_divider(countdown);
-        countdown = next;
-        samples += usize::from(due);
-    }
-    assert_eq!(samples, 4);
-    assert_eq!(countdown, 0);
-}
-
-#[test]
 fn pipe_watchdog_ignores_unprogrammed_or_idle_pipes() {
     assert_eq!(plan_pipe_watchdog(false, true, 5), PipeWatchdogAction::Idle);
     assert_eq!(plan_pipe_watchdog(true, false, 5), PipeWatchdogAction::Idle);

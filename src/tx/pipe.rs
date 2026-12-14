@@ -667,18 +667,6 @@ fn recover_pipe(pipes: &Pipes, index: u8) {
     pipe.watchdog.set(PIPE_WATCHDOG_RELOAD);
 }
 
-/// Number of cooperative main-loop passes between expensive hardware-timer
-/// samples. The timer still determines elapsed time; this only gates MMIO.
-pub const WATCHDOG_TIMER_SAMPLE_DIVIDER: u8 = 16;
-
-pub const fn advance_watchdog_timer_divider(countdown: u8) -> (u8, bool) {
-    if countdown == 0 {
-        (WATCHDOG_TIMER_SAMPLE_DIVIDER - 1, true)
-    } else {
-        (countdown - 1, false)
-    }
-}
-
 /// One pipe's watchdog decision, from vendor `FUN_00003bac` (the 200 ms timer
 /// that Ghidra never turned into a function, recovered by disassembly).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

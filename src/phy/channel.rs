@@ -830,7 +830,7 @@ pub(super) fn gain_computation_input(
     second_limit: i32,
 ) -> Result<GainComputationInput, GainProgrammingError> {
     let sdd = self::calibration();
-    gain_computation_input_from(&sdd, profile, rate, first_limit, second_limit)
+    gain_computation_input_from(sdd, profile, rate, first_limit, second_limit)
 }
 
 pub(super) fn encoded_gain_words(gain_code: u16, rssi_value: u16) -> (u32, u32) {

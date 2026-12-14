@@ -78,7 +78,19 @@ impl KeyRecord {
 /// after successful authentication, through reordering until publication.
 /// A removed/replaced installation cannot authorize a delayed plaintext.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RxKeyEpoch(NonZeroU32);
+pub struct RxKeyEpoch {
+    slot: u8,
+    generation: NonZeroU32,
+}
+
+fn same_key_scope(a: &KeyRecord, b: &KeyRecord) -> bool {
+    a.if_id == b.if_id
+        && match (a.scope, b.scope) {
+            (KeyScope::Group { key_id: a }, KeyScope::Group { key_id: b }) => a == b,
+            (KeyScope::Pairwise { peer: a }, KeyScope::Pairwise { peer: b }) => a == b,
+            _ => false,
+        }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeyError {
@@ -317,6 +329,9 @@ const RESERVATION_REFUSALS: u8 = 8;
 /// The key table and the AES-CCM engine.
 pub struct Crypto {
     keys: [Option<KeyRecord>; MAX_KEYS],
+    /// Active key slots, and the slots that currently win their scope.
+    active_keys: u32,
+    current_keys: u32,
     /// Replaced and removed keys, for their counters only.
     history: [Option<KeyRecord>; KEY_HISTORY],
     next_history: usize,
@@ -367,6 +382,8 @@ impl Crypto {
     pub const fn new() -> Self {
         Self {
             keys: [None; MAX_KEYS],
+            active_keys: 0,
+            current_keys: 0,
             history: [None; KEY_HISTORY],
             next_history: 0,
             last_generation: 0,
@@ -461,6 +478,7 @@ impl Crypto {
         {
             *selected = Some(request.index);
         }
+        self.refresh_key_masks();
         Ok(())
     }
 
@@ -469,6 +487,41 @@ impl Crypto {
         if let Some(removed) = self.keys.get_mut(usize::from(index)).and_then(Option::take) {
             self.remember(removed);
         }
+        self.refresh_key_masks();
+    }
+
+    fn refresh_key_masks(&mut self) {
+        let mut active = 0_u32;
+        for (index, key) in self.keys.iter().enumerate() {
+            if key.is_some() {
+                active |= 1 << index;
+            }
+        }
+        self.active_keys = active;
+        let mut current = 0_u32;
+        for index in 0..MAX_KEYS {
+            let Some(key) = self.keys[index].as_ref() else {
+                continue;
+            };
+            let mut wins = true;
+            for (other_index, other) in self.keys.iter().enumerate() {
+                let Some(other) = other.as_ref() else {
+                    continue;
+                };
+                if other_index != index
+                    && same_key_scope(key, other)
+                    && (other.generation > key.generation
+                        || (other.generation == key.generation && other_index > index))
+                {
+                    wins = false;
+                    break;
+                }
+            }
+            if wins {
+                current |= 1 << index;
+            }
+        }
+        self.current_keys = current;
     }
 
     /// Remember counter high-water marks, not receive authority. Removing
@@ -524,27 +577,47 @@ impl Crypto {
 
     /// The pairwise key of a unicast receiver, a group key otherwise: an
     /// access point holds its group key before any client's pairwise key.
-    fn tx_key(&mut self, if_id: u8, receiver: &[u8]) -> Option<&mut KeyRecord> {
-        let group_addressed = receiver[0] & 1 != 0;
-        if group_addressed {
+    fn tx_key_slot(&self, if_id: u8, receiver: &[u8]) -> Option<usize> {
+        if receiver[0] & 1 != 0 {
             let slot = self
                 .tx_group_slots
                 .get(usize::from(if_id))
                 .copied()
                 .flatten()?;
-            self.keys
-                .get_mut(usize::from(slot))?
-                .as_mut()
-                .filter(|key| key.if_id == if_id && matches!(key.scope, KeyScope::Group { .. }))
+            let key = self.keys.get(usize::from(slot))?.as_ref()?;
+            (key.if_id == if_id && matches!(key.scope, KeyScope::Group { .. }))
+                .then_some(usize::from(slot))
         } else {
-            self.keys
-                .iter_mut()
-                .flatten()
-                .filter(|key| key.is_pairwise_with(if_id, receiver))
-                .max_by_key(|key| key.generation)
+            let mut best = None;
+            let mut mask = self.active_keys;
+            while mask != 0 {
+                let index = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let Some(key) = self.keys[index].as_ref() else {
+                    continue;
+                };
+                if key.is_pairwise_with(if_id, receiver)
+                    && best.is_none_or(|best: usize| {
+                        key.generation
+                            >= self.keys[best]
+                                .as_ref()
+                                .map_or(0, |best_key| best_key.generation)
+                    })
+                {
+                    best = Some(index);
+                }
+            }
+            best
         }
     }
 
+    #[cfg(test)]
+    fn tx_key(&mut self, if_id: u8, receiver: &[u8]) -> Option<&mut KeyRecord> {
+        let slot = self.tx_key_slot(if_id, receiver)?;
+        self.keys[slot].as_mut()
+    }
+
+    #[cfg(test)]
     fn rx_key(
         &self,
         if_id: u8,
@@ -563,30 +636,43 @@ impl Crypto {
         key_id: u8,
         group_addressed: bool,
     ) -> Option<usize> {
-        self.keys
-            .iter()
-            .enumerate()
-            .filter_map(|(index, key)| Some((index, key.as_ref()?)))
-            .filter(|(_, key)| {
-                // Key ID zero is valid for a GTK too. Choose the key class from
-                // Address 1 before lookup, rather than letting table order decide.
-                if group_addressed {
-                    key.if_id == if_id && key.scope == KeyScope::Group { key_id }
-                } else {
-                    key_id == 0 && key.is_pairwise_with(if_id, transmitter)
-                }
-            })
-            .max_by_key(|(_, key)| key.generation)
-            .map(|(index, _)| index)
+        let mut best = None;
+        let mut mask = self.active_keys;
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(key) = self.keys[index].as_ref() else {
+                continue;
+            };
+            let matches = if group_addressed {
+                key.if_id == if_id && key.scope == KeyScope::Group { key_id }
+            } else {
+                key_id == 0 && key.is_pairwise_with(if_id, transmitter)
+            };
+            if matches
+                && best.is_none_or(|best: usize| {
+                    key.generation
+                        >= self.keys[best]
+                            .as_ref()
+                            .map_or(0, |best_key| best_key.generation)
+                })
+            {
+                best = Some(index);
+            }
+        }
+        best
     }
 
     /// Check authority before a decrypted frame can affect a reorder window.
     /// Do not advance the replay counter until delivery order is known.
     pub fn rx_key_epoch_is_active(&self, if_id: u8, epoch: RxKeyEpoch) -> bool {
-        self.keys
-            .iter()
-            .flatten()
-            .any(|key| key.if_id == if_id && key.generation == epoch.0.get())
+        let slot = usize::from(epoch.slot);
+        let Some(key) = self.keys.get(slot).and_then(Option::as_ref) else {
+            return false;
+        };
+        key.if_id == if_id
+            && key.generation == epoch.generation.get()
+            && self.current_keys & (1 << slot) != 0
     }
 
     /// Replay check of a decrypted frame on its way to the host, in the
@@ -597,13 +683,21 @@ impl Crypto {
         let Some((transmitter, key_id, group_addressed, tid, pn)) = rx_packet_number(frame) else {
             return false;
         };
-        let Some(index) = self.rx_key_index(if_id, &transmitter, key_id, group_addressed) else {
+        let slot = usize::from(epoch.slot);
+        if self.current_keys & (1 << slot) == 0 {
+            return false;
+        }
+        let Some(record) = self.keys[slot].as_mut() else {
             return false;
         };
-        let Some(record) = self.keys[index].as_mut() else {
+        if record.if_id != if_id || record.generation != epoch.generation.get() {
             return false;
+        }
+        let matches_scope = match record.scope {
+            KeyScope::Group { key_id: record_id } => group_addressed && record_id == key_id,
+            KeyScope::Pairwise { peer } => !group_addressed && key_id == 0 && peer == transmitter,
         };
-        if record.generation != epoch.0.get() {
+        if !matches_scope {
             return false;
         }
         let last = &mut record.rx_pn[usize::from(tid)];
@@ -684,11 +778,13 @@ impl Crypto {
         let receiver: [u8; 6] = frame[4..10]
             .try_into()
             .map_err(|_| CcmpError::MalformedFrame)?;
-        self.tx_key(if_id, &receiver).ok_or(CcmpError::MissingKey)?;
+        let key_slot = self
+            .tx_key_slot(if_id, &receiver)
+            .ok_or(CcmpError::MissingKey)?;
         if !self.may_start(Direction::Tx) {
             return Ok(Started::Busy);
         }
-        self.encrypt_with_next_pn(frame, control, header, if_id, &receiver)?;
+        self.encrypt_with_next_pn(frame, control, header, key_slot)?;
         self.running = Some(Direction::Tx);
         Ok(Started::Running(Job {
             direction: Direction::Tx,
@@ -701,10 +797,9 @@ impl Crypto {
         frame: &mut [u8],
         control: u16,
         header: usize,
-        if_id: u8,
-        receiver: &[u8; 6],
+        key_slot: usize,
     ) -> Result<(), CcmpError> {
-        let key = self.tx_key(if_id, receiver).ok_or(CcmpError::MissingKey)?;
+        let key = self.keys[key_slot].as_mut().ok_or(CcmpError::MissingKey)?;
         if key.tx_pn >= MAX_PACKET_NUMBER {
             return Err(CcmpError::PacketNumberExhausted);
         }
@@ -747,11 +842,13 @@ impl Crypto {
         let receiver: [u8; 6] = frame[4..10]
             .try_into()
             .map_err(|_| CcmpError::MalformedFrame)?;
-        self.tx_key(if_id, &receiver).ok_or(CcmpError::MissingKey)?;
+        let key_slot = self
+            .tx_key_slot(if_id, &receiver)
+            .ok_or(CcmpError::MissingKey)?;
         while !self.engine_idle() {
             core::hint::spin_loop();
         }
-        self.encrypt_with_next_pn(frame, control, header, if_id, &receiver)?;
+        self.encrypt_with_next_pn(frame, control, header, key_slot)?;
         let outcome = self.engine.wait();
         if outcome == Err(CcmpError::HardwareTimeout) {
             crate::halt_always!();
@@ -787,11 +884,15 @@ impl Crypto {
             .try_into()
             .map_err(|_| CcmpError::MalformedFrame)?;
         let group_addressed = frame[4] & 1 != 0;
-        let record = self
-            .rx_key(if_id, &transmitter, key_id, group_addressed)
+        let key_slot = self
+            .rx_key_index(if_id, &transmitter, key_id, group_addressed)
             .ok_or(CcmpError::MissingKey)?;
+        let record = self.keys[key_slot].as_ref().ok_or(CcmpError::MissingKey)?;
         let key = record.key;
-        let epoch = RxKeyEpoch(NonZeroU32::new(record.generation).ok_or(CcmpError::MissingKey)?);
+        let epoch = RxKeyEpoch {
+            slot: key_slot as u8,
+            generation: NonZeroU32::new(record.generation).ok_or(CcmpError::MissingKey)?,
+        };
         if !self.may_start(Direction::Rx) {
             return Ok(Started::Busy);
         }
@@ -926,10 +1027,14 @@ mod tests {
         let Some((transmitter, key_id, group, _, _)) = rx_packet_number(frame) else {
             return false;
         };
-        let Some(key) = crypto.rx_key(0, &transmitter, key_id, group) else {
+        let Some(slot) = crypto.rx_key_index(0, &transmitter, key_id, group) else {
             return false;
         };
-        let epoch = RxKeyEpoch(NonZeroU32::new(key.generation).unwrap());
+        let generation = NonZeroU32::new(crypto.keys[slot].as_ref().unwrap().generation).unwrap();
+        let epoch = RxKeyEpoch {
+            slot: slot as u8,
+            generation,
+        };
         crypto.accept_rx_packet_number(0, frame, epoch)
     }
 
@@ -1070,6 +1175,7 @@ mod tests {
                 ..pairwise([0x12, 0x42, 0x2a, 0x37, 0x70, 0x07], key)
             });
             crypto.last_generation = 2;
+            crypto.refresh_key_masks();
         }
         let mut frame = [0_u8; 26 + 8 + 16 + 8];
         frame[..26].copy_from_slice(&[
@@ -1395,7 +1501,7 @@ mod tests {
         assert!(received_ok(&mut crypto, &old, 1));
         install_pairwise(&mut crypto, 0, old); // Identical active upload needs no new epoch.
         assert!(received_ok(&mut crypto, &old, 2));
-        assert_eq!(core::mem::size_of::<Option<RxKeyEpoch>>(), 4);
+        assert_eq!(core::mem::size_of::<Option<RxKeyEpoch>>(), 8);
     }
 
     #[test]
@@ -1462,6 +1568,7 @@ mod tests {
             for records in [[pairwise, group], [group, pairwise]] {
                 let mut crypto = Crypto::new();
                 crypto.keys[..2].copy_from_slice(&records);
+                crypto.refresh_key_masks();
                 for (receiver, key_id, key) in [
                     ([0x06; 6], 0, [0x11; 16]),
                     ([0xff; 6], group_id, [0x22; 16]),
@@ -1481,6 +1588,7 @@ mod tests {
         crypto.keys[0] = Some(group(0, [0x22; 16]));
         crypto.tx_group_slots[0] = Some(0);
         crypto.keys[1] = Some(pairwise([0x02; 6], [0x11; 16]));
+        crypto.refresh_key_masks();
         assert_eq!(
             crypto.tx_key(0, &[0x02; 6]).map(|key| key.key),
             Some([0x11; 16])
@@ -1609,6 +1717,7 @@ mod tests {
                 generation: 1,
                 ..key
             });
+            crypto.refresh_key_masks();
             let mut frame = sealed_rx_frame(receiver, 0, &[0x11; 16]);
             assert_eq!(
                 decrypt_rx_frame(&mut crypto, &mut frame, 0),

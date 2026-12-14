@@ -200,14 +200,13 @@ fn waits_for_drain(firmware: &crate::firmware::Firmware, request: &ReceivedReque
 /// uplink bursts fill A-MPDUs quickly without starving other lanes.
 ///
 /// The caller must not re-enter this lane before the call returns.
-pub fn service_one(firmware: &mut crate::firmware::Firmware) {
+pub fn service_one(firmware: &mut crate::firmware::Firmware, now: u32) {
     for _ in 0..4 {
         // A held request bypasses poll_request's response-storage check. Leave
         // its owner in place until both queue space and a reply buffer are free.
         if !firmware.transport.output_available() {
             return;
         }
-        let now = crate::platform::timer_now();
         let Some(HeldRequest { request, since }) = firmware.held_request.take().or_else(|| {
             firmware
                 .transport
@@ -240,7 +239,7 @@ pub fn service_one(firmware: &mut crate::firmware::Firmware) {
             }
             None
         };
-        if !dispatch_single_request(firmware, request, key_status) {
+        if !dispatch_single_request(firmware, request, key_status, now) {
             return;
         }
     }
@@ -252,6 +251,7 @@ fn dispatch_single_request(
     firmware: &mut crate::firmware::Firmware,
     request: ReceivedRequest,
     key_status: Option<u32>,
+    now: u32,
 ) -> bool {
     let crate::firmware::Firmware {
         transport,
@@ -325,7 +325,6 @@ fn dispatch_single_request(
                 // JOIN already publishes the active VIF, channel, and rate
                 // state used by this firmware; what is left is the
                 // beacon-loss count.
-                let now = crate::platform::timer_now();
                 let status = parameters
                     .map(|parameters| {
                         power_save.set_aid(parameters.aid);
@@ -406,10 +405,7 @@ fn dispatch_single_request(
                 // A failed SET_PM would deadlock cw1200 while joined; a
                 // malformed one keeps the current mode.
                 if let Ok((mode, idle)) = request {
-                    power_save.set_mode(
-                        crate::power_save::Mode::from_set_pm(mode, idle),
-                        crate::platform::timer_now(),
-                    );
+                    power_save.set_mode(crate::power_save::Mode::from_set_pm(mode, idle), now);
                 }
                 pending.set_pm_complete = true;
                 status_response(0, output)
@@ -484,7 +480,7 @@ fn dispatch_single_request(
                     );
                     if admitted {
                         // Its PM bit is clear: the AP takes us for awake.
-                        power_save.on_traffic(crate::platform::timer_now());
+                        power_save.on_traffic(now);
                         publish_response = false;
                         admitted_data_tx = true;
                         Ok(0)
@@ -506,7 +502,7 @@ fn dispatch_single_request(
                     }
                     // EAPOL, management, a null: its PM bit clear wakes the AP.
                     if tx_request.is_unicast() {
-                        power_save.on_traffic(crate::platform::timer_now());
+                        power_save.on_traffic(now);
                     }
                     service_management_request(
                         events,
