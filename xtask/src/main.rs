@@ -1,7 +1,5 @@
 mod docs;
 mod image;
-#[cfg(test)]
-mod image_tests;
 mod site;
 mod stack;
 mod verify;

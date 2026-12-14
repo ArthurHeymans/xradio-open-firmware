@@ -258,7 +258,6 @@ const INTERRUPT_ROUTING_BASE: usize = 0x0abb_0000;
 const SYSTEM_CONTROL_BASE: usize = 0x0a98_0000;
 const TIMERS_BASE: usize = 0x0ac0_0000;
 const PLATFORM_CONTROL_BASE: usize = 0x0ac8_0000;
-const HIF_SHARED_BASE: usize = 0x0ab0_0100;
 
 const MAC_REGISTER_BASE: usize = 0x09c0_0000;
 const AES_REGISTER_BASE: usize = 0x09c5_0000;
@@ -814,14 +813,5 @@ pub fn enable_packet_controller() {
 /// This must run after [`prepare_dma_and_clocks`]. A bounded form is used for
 /// bring-up so a bad prerequisite cannot trap the experiment indefinitely.
 pub fn try_activate_hif(max_polls: u32) -> bool {
-    unsafe {
-        let _ = (HIF_SHARED_BASE.wrapping_add(0x40) as *const u32).read_volatile();
-        for _ in 0..max_polls {
-            if (HIF_SHARED_BASE.wrapping_add(0x34) as *const u32).read_volatile() & (1 << 10) == 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-    }
-    false
+    crate::hif::try_activate(max_polls)
 }
