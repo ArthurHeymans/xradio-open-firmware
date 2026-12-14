@@ -40,6 +40,29 @@ pub enum PhyRetainedState {
     Locked,
 }
 
+/// The PHY operation state shared between receive/scan transitions and TX
+/// scheduler passes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhyOperation {
+    Off,
+    Stopped,
+    TxFinished,
+    Started,
+    TxProgrammed,
+    TxLocked,
+}
+
+impl PhyOperation {
+    pub const fn from_retained(state: PhyRetainedState) -> Self {
+        match state {
+            PhyRetainedState::Off => Self::Off,
+            PhyRetainedState::Idle => Self::Started,
+            PhyRetainedState::Programmed => Self::TxProgrammed,
+            PhyRetainedState::Locked => Self::TxLocked,
+        }
+    }
+}
+
 /// Software PHY state. The firmware is single-threaded and never takes
 /// interrupts, so plain `Cell`s give shared mutable access without locking.
 pub struct PhyState {
@@ -67,6 +90,8 @@ pub struct PhyState {
     pub temperature: Cell<i32>,
     /// PHY TX state: idle, TX programmed, or TX locked.
     pub retained_state: Cell<PhyRetainedState>,
+    /// Current PHY operation state around scheduler passes and radio stops.
+    pub operation: Cell<PhyOperation>,
     pub state_scale: Cell<i32>,
     pub threshold: Cell<i16>,
     /// The PLL divider last programmed (integer, fractional), its channel, and profile.
@@ -107,6 +132,7 @@ impl PhyState {
             temperature_offset: Cell::new(0),
             temperature: Cell::new(48_000),
             retained_state: Cell::new(PhyRetainedState::Off),
+            operation: Cell::new(PhyOperation::Off),
             state_scale: Cell::new(-1),
             threshold: Cell::new(0),
             pll_integer: Cell::new(0),
@@ -144,6 +170,7 @@ impl PhyState {
             .set(startup.temperature_offset.get());
         self.temperature.set(startup.temperature.get());
         self.retained_state.set(startup.retained_state.get());
+        self.operation.set(startup.operation.get());
         self.state_scale.set(startup.state_scale.get());
         self.threshold.set(startup.threshold.get());
         self.pll_integer.set(startup.pll_integer.get());
@@ -516,7 +543,15 @@ fn publish_completed_receive_state() {
         state = PhyRetainedState::Idle;
         self::state().retained_state.set(state);
     }
-    crate::tx::set_phy_operation(state);
+    self::state()
+        .operation
+        .set(PhyOperation::from_retained(state));
+}
+
+/// `pac_phy_stop_op`: enter command 7. The vendor arms the operation timer
+/// and cancels it immediately, which leaves no trace.
+pub fn stop_operation() {
+    self::state().operation.set(PhyOperation::Stopped);
 }
 
 /// A station's doze: the receiver off (vendor `phy_enter_state3`), then the
@@ -532,7 +567,7 @@ pub fn doze_receiver() -> bool {
     crate::mac::low_mac()
         .receive_state
         .set(crate::mac::ReceiverState::Dozing);
-    crate::tx::stop_phy_operation_7();
+    stop_operation();
     start_scan_stop_calibration_state();
     // The PHY must come back through RF initialization, not the
     // same-channel shortcut.

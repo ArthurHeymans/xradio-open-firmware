@@ -284,7 +284,7 @@ impl Scan {
                     }
                     return Some(stop);
                 }
-                crate::tx::stop_phy_operation_7();
+                crate::phy::stop_operation();
                 crate::phy::start_scan_stop_calibration_state();
                 Some(Stop::DrainFifo)
             }

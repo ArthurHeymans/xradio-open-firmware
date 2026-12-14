@@ -84,11 +84,30 @@ pub enum ProbeBuildError {
     CryptoFailure,
 }
 
+/// MAC-level TX state owned by [`TxEngine`]. Kept in `Cell`s so internal
+/// helpers can borrow contexts and pipes while mutating MAC state across
+/// cooperative passes.
+pub(crate) struct MacTx {
+    /// Duration word whose sequence number advances on the next TX end.
+    #[cfg(target_arch = "arm")]
+    pub(crate) pending_sequence: core::cell::Cell<Option<u8>>,
+}
+
+impl MacTx {
+    pub(crate) const fn new() -> Self {
+        Self {
+            #[cfg(target_arch = "arm")]
+            pending_sequence: core::cell::Cell::new(None),
+        }
+    }
+}
+
 /// The TX engine's runtime: it consumes the MAC event FIFO, tracks the frames
 /// it published and their completions, and owns the scratch frame used to
 /// prepare probes and host management frames. The firmware creates one and
 /// passes it to whichever subsystem currently services the MAC.
 pub struct TxEngine {
+    pub(crate) mac: MacTx,
     #[cfg(target_arch = "arm")]
     pub(crate) probe: ActiveProbeRuntime,
     pub(crate) scratch: PreparedProbe,
@@ -123,6 +142,7 @@ impl TxEngine {
 
     pub const fn new() -> Self {
         Self {
+            mac: MacTx::new(),
             #[cfg(target_arch = "arm")]
             probe: ActiveProbeRuntime::new(),
             scratch: PreparedProbe::new(),

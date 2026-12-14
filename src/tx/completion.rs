@@ -335,10 +335,10 @@ impl SingleProbeMacBackend {
 /// non-empty.
 /// Service MAC events and queued completions for either runtime.
 #[cfg(target_arch = "arm")]
-fn service_mac_runtime(backend: &mut SingleProbeMacBackend, max_events: u32) {
+fn service_mac_runtime(mac: &MacTx, backend: &mut SingleProbeMacBackend, max_events: u32) {
     let readiness = read_u32(MAC_EVENT_READINESS as usize);
     if readiness as i32 >= 0 {
-        service_mac_event_fifo(backend, max_events);
+        service_mac_event_fifo(mac, backend, max_events);
     }
     service_completion_drain(backend);
 }
@@ -347,10 +347,11 @@ fn service_mac_runtime(backend: &mut SingleProbeMacBackend, max_events: u32) {
 /// completion. Host completions stay queued for the host runtime.
 #[cfg(target_arch = "arm")]
 pub(crate) fn service_single_probe_runtime(
+    mac: &MacTx,
     backend: &mut SingleProbeMacBackend,
     max_events: u32,
 ) -> Option<HostClass0Completion> {
-    service_mac_runtime(backend, max_events);
+    service_mac_runtime(mac, backend, max_events);
     backend.take_internal_completion()
 }
 
@@ -361,7 +362,7 @@ pub fn service_host_class0_runtime(
     engine: &mut TxEngine,
     max_events: u32,
 ) -> Option<HostClass0Completion> {
-    service_mac_runtime(&mut engine.probe.backend, max_events);
+    service_mac_runtime(&engine.mac, &mut engine.probe.backend, max_events);
     engine.probe.backend.take_completion()
 }
 

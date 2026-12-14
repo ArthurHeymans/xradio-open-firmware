@@ -476,7 +476,8 @@ pub fn service_active_probe(
         });
     }
     if let Some(published) = runtime.published {
-        let Some(completion) = service_single_probe_runtime(&mut runtime.backend, max_events)
+        let Some(completion) =
+            service_single_probe_runtime(&engine.mac, &mut runtime.backend, max_events)
         else {
             runtime.diagnostic = 0x2000;
             return ActiveProbeReport::Servicing;
@@ -589,7 +590,8 @@ pub fn service_host_management_tx(
                 error: ProbeBuildError::PipeSlotBusy,
             };
         }
-        let Some(completion) = service_single_probe_runtime(&mut runtime.backend, max_events)
+        let Some(completion) =
+            service_single_probe_runtime(&engine.mac, &mut runtime.backend, max_events)
         else {
             return HostManagementTxReport::Servicing;
         };
@@ -616,7 +618,7 @@ pub fn service_host_management_tx(
         // FIQ, including between host transmissions. Cooperatively drain the
         // FIFO and completion task here as well, otherwise beacon/radio/pipe
         // events remain stale until the next class-6 publication.
-        let _ = service_single_probe_runtime(&mut runtime.backend, max_events);
+        let _ = service_single_probe_runtime(&engine.mac, &mut runtime.backend, max_events);
         return HostManagementTxReport::Idle;
     };
     if runtime.published.is_some() {

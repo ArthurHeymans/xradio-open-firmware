@@ -1,5 +1,4 @@
 use crate::global::Global;
-use core::cell::Cell;
 
 use super::*;
 
@@ -352,7 +351,11 @@ pub(crate) fn service_tx_status(
 
 /// Pipe-phase effects of an event with bit 25 set (`0x9ee4..`).
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_pipe_phase(backend: &mut SingleProbeMacBackend, event: MacEvent) {
+pub(crate) fn service_pipe_phase(
+    mac: &MacTx,
+    backend: &mut SingleProbeMacBackend,
+    event: MacEvent,
+) {
     {
         let pipe = event.pipe_index();
         if let Some(pipe) = pipe {
@@ -361,14 +364,14 @@ pub(crate) fn service_pipe_phase(backend: &mut SingleProbeMacBackend, event: Mac
         match event.phase {
             2 => match pipe {
                 Some(pipe) => {
-                    SEQUENCING.sequence_pending.set(false);
-                    service_pipe_tx_start(pipe);
+                    mac.pending_sequence.set(None);
+                    service_pipe_tx_start(mac, pipe);
                 }
-                None => service_mac_irq_count_status(event.event_type),
+                None => service_mac_irq_count_status(mac, event.event_type),
             },
             3 | 1 if event.phase == 3 || event.event_type == 0x19 => {
-                if SEQUENCING.sequence_pending.get() {
-                    let index = usize::from(SEQUENCING.sequence_slot.get());
+                if let Some(slot) = mac.pending_sequence.get() {
+                    let index = usize::from(slot);
                     let duration = packet_ram::duration_word(index);
                     write_u16(duration, read_u16(duration).wrapping_add(0x10) & !0x0f);
                 }
@@ -388,14 +391,14 @@ pub(crate) fn service_pipe_phase(backend: &mut SingleProbeMacBackend, event: Mac
 /// Every effect of one destructively consumed MAC event. There is no
 /// rejection or deferral path.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_mac_event(backend: &mut SingleProbeMacBackend, event: MacEvent) {
+pub(crate) fn service_mac_event(mac: &MacTx, backend: &mut SingleProbeMacBackend, event: MacEvent) {
     {
         trace_mac_event(event.raw);
         if event.beacon_marker {
             crate::ap::TBTT_EVENTS.set(crate::ap::TBTT_EVENTS.get().wrapping_add(1));
         }
         if event.pipe_marker {
-            service_pipe_phase(backend, event);
+            service_pipe_phase(mac, backend, event);
         }
         // One scheduler-word snapshot serves both bit-23 service and bit-24
         // status, even though bit-23 acknowledgement changes the register.
@@ -446,14 +449,18 @@ pub(crate) fn terminal_probe_backend_fault(pipe: u8) -> ! {
 /// The caller must exclusively own `0x09c00a20/24`, all MAC pipe state, and
 /// completion processing for the entire call. A fatal event never returns.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_mac_event_fifo(backend: &mut SingleProbeMacBackend, max_events: u32) {
+pub(crate) fn service_mac_event_fifo(
+    mac: &MacTx,
+    backend: &mut SingleProbeMacBackend,
+    max_events: u32,
+) {
     if max_events == 0 {
         return;
     }
     let mut processed = 0_u32;
     let mut raw = read_u32(crate::platform::mac_register(0x0a20));
     while let Some(event) = MacEvent::decode(raw) {
-        service_mac_event(backend, event);
+        service_mac_event(mac, backend, event);
         backend.serviced = backend.serviced.wrapping_add(1);
         processed += 1;
         if processed == max_events || (read_u32(MAC_EVENT_READINESS as usize) as i32) < 0 {
@@ -461,50 +468,6 @@ pub(crate) fn service_mac_event_fifo(backend: &mut SingleProbeMacBackend, max_ev
         }
         raw = read_u32(crate::platform::mac_register(0x0a20));
     }
-}
-
-/// State TX keeps across MAC events: the PHY operation it drives around a
-/// scheduler pass, and the duration word whose sequence number advances when
-/// the frame that used it ends.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PhyOperation {
-    Off,
-    Stopped,
-    TxFinished,
-    Started,
-    TxProgrammed,
-    TxLocked,
-}
-
-impl PhyOperation {
-    const fn from_retained(state: crate::phy::PhyRetainedState) -> Self {
-        match state {
-            crate::phy::PhyRetainedState::Off => Self::Off,
-            crate::phy::PhyRetainedState::Idle => Self::Started,
-            crate::phy::PhyRetainedState::Programmed => Self::TxProgrammed,
-            crate::phy::PhyRetainedState::Locked => Self::TxLocked,
-        }
-    }
-}
-
-pub(crate) struct TxSequencing {
-    pub(crate) phy_operation: Cell<PhyOperation>,
-    /// `sequence_slot` names a duration word the next TX end advances.
-    pub(crate) sequence_pending: Cell<bool>,
-    pub(crate) sequence_slot: Cell<u8>,
-}
-
-static SEQUENCING: Global<TxSequencing> = Global::new(TxSequencing {
-    phy_operation: Cell::new(PhyOperation::Off),
-    sequence_pending: Cell::new(false),
-    sequence_slot: Cell::new(0),
-});
-
-/// Records the PHY operation state the receive path leaves behind.
-pub fn set_phy_operation(state: crate::phy::PhyRetainedState) {
-    SEQUENCING
-        .phy_operation
-        .set(PhyOperation::from_retained(state));
 }
 
 /// Command-3 path through `phy_state_cmd_dispatch` (Thumb `0x16fa0`): lock
@@ -565,12 +528,11 @@ pub(crate) const fn next_phy_operation_1_state(
 /// PHY operation state must be exclusively owned.
 #[cfg(target_arch = "arm")]
 pub fn start_phy_operation_1() {
-    let global_state = &crate::phy::state().retained_state;
-    let next = next_phy_operation_1_state(global_state.get());
-    global_state.set(next);
-    SEQUENCING
-        .phy_operation
-        .set(PhyOperation::from_retained(next));
+    let phy = crate::phy::state();
+    let next = next_phy_operation_1_state(phy.retained_state.get());
+    phy.retained_state.set(next);
+    phy.operation
+        .set(crate::phy::PhyOperation::from_retained(next));
     // The vendor also starts a 10 s PHY operation timeout here. Nothing in
     // this firmware handles its expiry, and timer 1 wakes the main loop.
 }
@@ -635,9 +597,10 @@ pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
         }
     }
 
-    if SEQUENCING.phy_operation.get() == PhyOperation::TxProgrammed {
+    let operation = &crate::phy::state().operation;
+    if operation.get() == crate::phy::PhyOperation::TxProgrammed {
         dispatch_phy_command_3();
-        SEQUENCING.phy_operation.set(PhyOperation::TxFinished);
+        operation.set(crate::phy::PhyOperation::TxFinished);
     }
 }
 
@@ -650,7 +613,7 @@ pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
 /// Pipe/slot/frame records, packet headers, duration tables and PHY MMIO must
 /// be valid and exclusively owned.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_pipe_tx_start(pipe: u8) {
+pub(crate) fn service_pipe_tx_start(mac: &MacTx, pipe: u8) {
     {
         let pipes = pipes();
         let record = pipes.pipe(pipe);
@@ -665,10 +628,11 @@ pub(crate) fn service_pipe_tx_start(pipe: u8) {
         record.slot(current).state.set(SlotState::Started);
         record.progressed();
         let context = live_slot.context.get();
-        if SEQUENCING.phy_operation.get() == PhyOperation::Started
+        let operation = &crate::phy::state().operation;
+        if operation.get() == crate::phy::PhyOperation::Started
             && dispatch_phy_command_2() == crate::phy::PhyRetainedState::Programmed
         {
-            SEQUENCING.phy_operation.set(PhyOperation::TxProgrammed);
+            operation.set(crate::phy::PhyOperation::TxProgrammed);
         }
 
         if record.state.get() == PipeState::Armed
@@ -688,8 +652,7 @@ pub(crate) fn service_pipe_tx_start(pipe: u8) {
             let mut flags = context.flags.get();
             flags.header_duration = true;
             context.flags.set(flags);
-            SEQUENCING.sequence_pending.set(true);
-            SEQUENCING.sequence_slot.set(rate);
+            mac.pending_sequence.set(Some(rate));
         }
 
         // Descriptor word 2 bit 27 marks a frame whose successor starts on its
@@ -719,22 +682,10 @@ pub(crate) fn trace_mac_event(raw: u32) {
 /// # Safety
 /// MAC scheduler state must be mapped.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_mac_irq_count_status(event_type: u8) {
+pub(crate) fn service_mac_irq_count_status(mac: &MacTx, event_type: u8) {
     if event_type != 0x19 {
         return;
     }
-    SEQUENCING.sequence_pending.set(true);
-    SEQUENCING
-        .sequence_slot
-        .set(crate::mac::low_mac().pas(0_usize).path_selector.get());
-}
-
-/// `pac_phy_stop_op`: enter command 7. The vendor arms the operation timer
-/// and cancels it immediately, which leaves no trace.
-///
-/// # Safety
-/// PHY command and scheduler-timer state must be exclusively owned.
-#[cfg(target_arch = "arm")]
-pub fn stop_phy_operation_7() {
-    SEQUENCING.phy_operation.set(PhyOperation::Stopped);
+    mac.pending_sequence
+        .set(Some(crate::mac::low_mac().pas(0_usize).path_selector.get()));
 }
