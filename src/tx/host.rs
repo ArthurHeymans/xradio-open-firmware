@@ -9,7 +9,6 @@
 use crate::global::Global;
 use core::cell::Cell;
 
-use super::ContextId;
 #[cfg(target_arch = "arm")]
 use super::hw::{read_u8, read_u16, write_u8, write_u16, write_u32};
 #[cfg(target_arch = "arm")]
@@ -18,6 +17,7 @@ use super::{
     QUEUE_TO_ACCESS_CATEGORY, STATUS_PENDING, SlotImage, contexts, emit_protection_descriptor,
     pipes,
 };
+use super::{ContextId, TxFlags};
 #[cfg(target_arch = "arm")]
 use crate::packet_ram;
 
@@ -172,7 +172,7 @@ pub struct HeaderClassification {
     pub payload_length: u16,
     pub qos_control: u16,
     pub tid: u8,
-    pub flags: u32,
+    pub flags: TxFlags,
     pub assign_sequence: bool,
 }
 
@@ -181,7 +181,7 @@ pub struct HeaderClassification {
 /// sequence-assignment decisions without touching VIF counters or hardware.
 pub fn classify_header(
     frame: &[u8],
-    initial_flags: u32,
+    initial_flags: TxFlags,
 ) -> Result<HeaderClassification, HeaderClassificationError> {
     if frame.len() < 2 || frame.len() > u16::MAX as usize {
         return Err(HeaderClassificationError::Truncated);
@@ -216,7 +216,10 @@ pub fn classify_header(
             // BAR with the no-response class (0x0200) left it uncompleted and the
             // host's TID queue stalled behind it (measured: 261 datagrams in 313
             // seconds against roughly 31,000 in 30).
-            flags: initial_flags | 0x1000 | 0x4000,
+            flags: TxFlags {
+                expects_block_ack: true,
+                ..initial_flags
+            },
             assign_sequence: false,
         });
     }
@@ -229,9 +232,10 @@ pub fn classify_header(
         return Err(HeaderClassificationError::Truncated);
     }
 
-    let mut flags = initial_flags | 0x1000;
+    let mut flags = initial_flags;
     if frame[4] & 1 != 0 {
-        flags |= 0x300;
+        flags.multicast = true;
+        flags.no_response = true;
     }
 
     let qos = frame_control & 0x008f == 0x0088;
@@ -246,20 +250,18 @@ pub fn classify_header(
         }
         qos_control = u16::from_le_bytes([frame[qos_offset], frame[qos_offset + 1]]);
         tid = (qos_control & 0x0f) as u8;
-        flags |= 0x0040_0000;
         if frame[4] & 1 == 0 {
-            flags |= 1;
+            flags.header_duration = true;
             // Vendor assigns a sequence number for ordinary QoS data unless
             // subtype bit 6 selects the exceptional shape.
             if frame_control & 0x0040 == 0 {
-                flags |= 0x2000_0000;
                 assign_sequence = true;
             }
         }
-        let ack_policy = u32::from((qos_control & 0x7f) >> 5);
-        flags = (flags & 0xffcf_ffff) | (ack_policy << 20);
+        let ack_policy = ((qos_control & 0x7f) >> 5) as u8;
+        flags.ack_policy = ack_policy;
         if ack_policy == 1 || ack_policy == 3 {
-            flags |= 0x200;
+            flags.no_response = true;
         }
         header_length += if frame_control & 0x8000 != 0 { 6 } else { 2 };
     }
@@ -821,7 +823,7 @@ pub struct HostSchedulerReservation {
     context: ContextId,
     pipe: u8,
     slot: u8,
-    original_flags: u32,
+    original_flags: TxFlags,
     original_slot: SlotImage,
     original_prefix: Option<(u8, SlotImage)>,
 }
@@ -903,9 +905,10 @@ impl HostSchedulerReservation {
 pub(crate) fn requeue_at_pas_head(id: ContextId) -> bool {
     let context = id.get();
     // Undo the aggregate's changes; the retry bit marks the retransmission.
-    context
-        .flags
-        .set((context.flags.get() & !(0x20 | 1 << 26)) | 0x10);
+    let mut flags = context.flags.get();
+    flags.aggregate = false;
+    flags.retried = true;
+    context.flags.set(flags);
     context
         .try_count
         .set(context.try_count.get().wrapping_add(1));
@@ -944,13 +947,6 @@ pub fn queued_pas_in_order() -> impl Iterator<Item = ContextId> {
     core::iter::successors(Some(PAS_RING.head.get()), |&index| Some(next_index(index)))
         .take_while(move |&index| index != tail)
         .filter_map(|index| PAS_RING.entry(index).get())
-}
-
-/// Vendor marks the first ordinary descriptor with bit 26 and every later
-/// descriptor in the same scheduler batch with bit 27 before
-/// `txp_build_pipe_descriptor(..., 0)`.
-const fn scheduler_batch_control_bits(original: u32, staged: u8) -> u32 {
-    original | if staged == 0 { 1 << 26 } else { 0x0800_0000 }
 }
 
 /// Select one PAS-ring frame, reserve its mapped idle pipe slot, and emit the
@@ -1054,16 +1050,13 @@ fn reserve_non_aggregate_scheduler_at(
     }
     let command = packet_ram::tx_command(usize::from(pipe), usize::from(slot)) as u32;
     let original_flags = context.flags.get();
+    let _ = staged;
 
     let original_ring_head = PAS_RING.take(ring_position);
-    context.flags.set(
-        scheduler_batch_control_bits(original_flags, staged)
-            | if protected.is_some_and(|timing| timing.kind == Protection::CtsToSelf) {
-                1 << 15
-            } else {
-                0
-            },
-    );
+    let mut flags = original_flags;
+    flags.suppress_success_backoff |=
+        protected.is_some_and(|timing| timing.kind == Protection::CtsToSelf);
+    context.flags.set(flags);
     let original_slot = record.slot(slot).reserve(id, context.frame_kind.get());
     let original_prefix = protected.map(|timing| {
         let prefix = prefix_slot.unwrap();
@@ -1150,18 +1143,11 @@ pub fn admit_host_tx(
         return Err((buffer, HostAdmissionError::PoolEmpty));
     };
     let context = id.get();
-    let flags = 0x0080_0000
-        | ((request.ht_tx_parameters >> 11) & 0xe0)
-        | if request.flags & 1 != 0 {
-            0x0001_0000
-        } else {
-            0
-        }
-        | if request.ht_tx_parameters & 3 == 1 {
-            8
-        } else {
-            0
-        };
+    let flags = TxFlags {
+        aggregate: (request.ht_tx_parameters >> 11) & 0x20 != 0,
+        two_stream: request.ht_tx_parameters & 3 == 1,
+        ..TxFlags::default()
+    };
     context.class.set(CLASS_HOST);
     context.frame.set(request.frame.as_ptr() as u32);
     context
@@ -1313,7 +1299,7 @@ mod tests {
         frame[4] = 0x02;
         frame[24..26].copy_from_slice(&0x0065_u16.to_le_bytes());
 
-        let classification = classify_header(&frame, 0x0080_0000);
+        let classification = classify_header(&frame, TxFlags::default());
         assert_eq!(
             classification,
             Ok(HeaderClassification {
@@ -1322,7 +1308,12 @@ mod tests {
                 payload_length: 14,
                 qos_control: 0x0065,
                 tid: 5,
-                flags: 0x20f0_1201,
+                flags: TxFlags {
+                    header_duration: true,
+                    no_response: true,
+                    ack_policy: 3,
+                    ..TxFlags::default()
+                },
                 assign_sequence: true,
             })
         );
@@ -1341,16 +1332,17 @@ mod tests {
         frame[18..20].copy_from_slice(&0x0120_u16.to_le_bytes());
 
         assert_eq!(
-            classify_header(&frame, 0),
+            classify_header(&frame, TxFlags::default()),
             Ok(HeaderClassification {
                 frame_control: 0x0084,
                 header_length: 20,
                 payload_length: 0,
                 qos_control: 0,
                 tid: 3,
-                // Bit 14 marks the BlockAck response class, which is what a
-                // BlockAckReq is answered with and what the host path retires on.
-                flags: 0x5000,
+                flags: TxFlags {
+                    expects_block_ack: true,
+                    ..TxFlags::default()
+                },
                 assign_sequence: false,
             })
         );
@@ -1363,7 +1355,7 @@ mod tests {
         frame[4] = 0x03;
         frame[30..32].copy_from_slice(&0x0002_u16.to_le_bytes());
 
-        let classification = classify_header(&frame, 0);
+        let classification = classify_header(&frame, TxFlags::default());
         assert_eq!(classification.map(|value| value.header_length), Ok(36));
         assert_eq!(classification.map(|value| value.payload_length), Ok(12));
         assert_eq!(classification.map(|value| value.tid), Ok(2));
@@ -1413,23 +1405,6 @@ mod tests {
                 ..ready
             }),
             NonAggregateSchedulerDecision::Complete(10)
-        );
-    }
-
-    #[test]
-    fn ordinary_batch_marks_first_and_later_descriptors_differently() {
-        let original = 0x0000_1234;
-        assert_eq!(
-            scheduler_batch_control_bits(original, 0),
-            original | 0x0400_0000
-        );
-        assert_eq!(
-            scheduler_batch_control_bits(original, 1),
-            original | 0x0800_0000
-        );
-        assert_eq!(
-            scheduler_batch_control_bits(original, 3),
-            original | 0x0800_0000
         );
     }
 

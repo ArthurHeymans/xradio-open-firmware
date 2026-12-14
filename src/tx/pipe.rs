@@ -979,7 +979,7 @@ pub(crate) fn execute_single_probe_publication<M: Hw>(
     let mut quantum = u32::from(pas.txop_limit[queue].get());
     let airtime = context.total_airtime.get() & 0xffff;
     if quantum == 0 {
-        if (context.flags.get() & 0x0fff) >> 10 != 0 {
+        if context.protection.get().is_some() {
             quantum = airtime;
         }
     } else if quantum <= airtime {

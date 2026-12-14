@@ -272,19 +272,30 @@ fn hardware_ring_identity_is_exact_for_each_pipe() {
 
 #[test]
 fn success_marker_gate_ignores_slot_kind_but_not_its_own_conditions() {
-    assert!(success_marker_resets_backoff(PipeState::Armed, 0xff, 0));
-    // Bit 4 (lifetime) is a different gate and must not block the reset.
+    let flags = TxFlags::default();
+    assert!(success_marker_resets_backoff(PipeState::Armed, 0xff, flags));
+    // The retry bit is a different gate and must not block the reset.
     assert!(success_marker_resets_backoff(
         PipeState::Armed,
         0xff,
-        1 << 4
+        TxFlags {
+            retried: true,
+            ..flags
+        }
     ));
-    assert!(!success_marker_resets_backoff(PipeState::Idle, 0xff, 0));
-    assert!(!success_marker_resets_backoff(PipeState::Armed, 0x0c, 0));
+    assert!(!success_marker_resets_backoff(PipeState::Idle, 0xff, flags));
+    assert!(!success_marker_resets_backoff(
+        PipeState::Armed,
+        0x0c,
+        flags
+    ));
     assert!(!success_marker_resets_backoff(
         PipeState::Armed,
         0xff,
-        1 << 15
+        TxFlags {
+            suppress_success_backoff: true,
+            ..flags
+        }
     ));
 }
 
@@ -549,7 +560,11 @@ fn aggregates_omit_cts_but_never_discard_requested_rts() {
     };
     context.payload_base.set(data.payload_base);
     context.ack_duration.set(data.ack);
-    context.flags.set(0x8808);
+    context.flags.set(TxFlags {
+        two_stream: true,
+        suppress_success_backoff: true,
+        ..TxFlags::default()
+    });
     context.protection.set(Some(ProtectionTiming::compute(
         Protection::CtsToSelf,
         0,
@@ -557,14 +572,24 @@ fn aggregates_omit_cts_but_never_discard_requested_rts() {
         data,
     )));
     assert!(omit_aggregate_cts(context));
-    assert_eq!(context.flags.get(), 8);
+    assert_eq!(
+        context.flags.get(),
+        TxFlags {
+            two_stream: true,
+            ..TxFlags::default()
+        }
+    );
     assert_eq!(context.protection.get(), None);
     assert_eq!(context.total_airtime.get(), data.total_airtime);
-    context.flags.set(0xc08);
+    let rts_flags = TxFlags {
+        two_stream: true,
+        ..TxFlags::default()
+    };
+    context.flags.set(rts_flags);
     let rts = ProtectionTiming::compute(Protection::Rts, 6, 0x17, data);
     context.protection.set(Some(rts));
     assert!(!omit_aggregate_cts(context));
-    assert_eq!(context.flags.get(), 0xc08);
+    assert_eq!(context.flags.get(), rts_flags);
     assert_eq!(context.protection.get(), Some(rts));
     context.protection.set(None);
 }
@@ -738,21 +763,43 @@ fn context_ids_split_host_and_internal_contexts() {
 
 #[test]
 fn single_frame_secondary_command_matches_vendor_qos_branch() {
+    let default = TxFlags::default();
     assert_eq!(
-        single_frame_secondary_command(0, 0x50, 0),
+        single_frame_secondary_command(default, 0x50, 0),
         0x2100_0000 | (packet_ram::duration_word(0) as u32 & 0x007f_ffff)
     );
     assert_eq!(
-        single_frame_secondary_command(0, 0x50, 1),
+        single_frame_secondary_command(default, 0x50, 1),
         0x2100_0000 | (packet_ram::duration_word(1) as u32 & 0x007f_ffff)
     );
-    assert_eq!(single_frame_secondary_command(1, 0x50, 0), 0x3200_0050);
+    assert_eq!(
+        single_frame_secondary_command(
+            TxFlags {
+                header_duration: true,
+                ..default
+            },
+            0x50,
+            0
+        ),
+        0x3200_0050
+    );
 }
 
 #[test]
 fn single_frame_pas_timing_distinguishes_probe_and_ack_classes() {
-    let probe = compute_single_frame_pas_timing(0x117, 0, 50, 0x1300, 0x2c, false)
-        .unwrap_or_else(|| panic!("missing probe timing"));
+    let probe = compute_single_frame_pas_timing(
+        0x117,
+        0,
+        50,
+        TxFlags {
+            multicast: true,
+            no_response: true,
+            ..TxFlags::default()
+        },
+        0x2c,
+        false,
+    )
+    .unwrap_or_else(|| panic!("missing probe timing"));
     assert_eq!(probe.frame_kind, 0xff);
     assert_eq!(probe.ack, 0);
     assert_ne!(probe.payload_base, 0);
@@ -762,8 +809,9 @@ fn single_frame_pas_timing_distinguishes_probe_and_ack_classes() {
         u32::from(probe.payload_base) * 0x8000
     );
 
-    let authentication = compute_single_frame_pas_timing(0x117, 0, 30, 0x0080_1000, 0x2c, false)
-        .unwrap_or_else(|| panic!("missing authentication timing"));
+    let authentication =
+        compute_single_frame_pas_timing(0x117, 0, 30, TxFlags::default(), 0x2c, false)
+            .unwrap_or_else(|| panic!("missing authentication timing"));
     assert_eq!(authentication.frame_kind, 0x11);
     assert_eq!(authentication.ack, 0x2c);
     assert_eq!(
@@ -954,7 +1002,7 @@ fn dot11_header_shapes_keep_software_parsing_separate_from_descriptor_split() {
 
 #[test]
 fn phy_rate_words_match_legacy_and_ht_classes() {
-    let legacy = build_phy_rate_words(0, 2, 0, 3, 5);
+    let legacy = build_phy_rate_words(0, 2, TxFlags::default(), 3, 5);
     assert_eq!(
         legacy,
         PhyRateWords {
@@ -964,7 +1012,17 @@ fn phy_rate_words_match_legacy_and_ht_classes() {
     );
     assert_eq!(finalize_phy_control(legacy, 0, 100), 2);
 
-    let ht_mixed = build_phy_rate_words(14, 0, 0x28, 3, 7);
+    let ht_mixed = build_phy_rate_words(
+        14,
+        0,
+        TxFlags {
+            aggregate: true,
+            two_stream: true,
+            ..TxFlags::default()
+        },
+        3,
+        7,
+    );
     assert_eq!(
         ht_mixed,
         PhyRateWords {
@@ -974,7 +1032,16 @@ fn phy_rate_words_match_legacy_and_ht_classes() {
     );
     assert_eq!(finalize_phy_control(ht_mixed, 14, 100), 0x0006_c006);
 
-    let ht_greenfield = build_phy_rate_words(14, 0, 0x20, 3, 7);
+    let ht_greenfield = build_phy_rate_words(
+        14,
+        0,
+        TxFlags {
+            aggregate: true,
+            ..TxFlags::default()
+        },
+        3,
+        7,
+    );
     assert_eq!(finalize_phy_control(ht_greenfield, 14, 100), 6);
 }
 
@@ -1050,30 +1117,27 @@ fn bounded_completion_queue_wraps_fifo_and_enforces_capacity() {
 
 #[test]
 fn multi_pipe_publish_preserves_in_progress_phy_transition() {
+    use crate::phy::PhyRetainedState;
     // Sequence: publish A -> start A -> publish B -> finish A -> start B.
-    let mut global_state = 2_u8;
+    let mut global_state = PhyRetainedState::Off;
 
-    // publish A: command 1 moves global/seq to 3.
+    // publish A: command 1 moves global/seq to Idle.
     global_state = next_phy_operation_1_state(global_state);
-    let mut phy_operation = global_state;
-    assert_eq!((global_state, phy_operation), (3, 3));
+    assert_eq!(global_state, PhyRetainedState::Idle);
 
-    // start A: command 2 programs TX PHY and moves global/seq to 4.
-    assert_eq!(phy_operation, 3);
-    global_state = 4;
+    // start A: command 2 programs TX PHY and moves global/seq to Programmed.
+    global_state = PhyRetainedState::Programmed;
 
-    // publish B while A is in flight: must NOT overwrite state 4 back to 3.
+    // publish B while A is in flight: must NOT overwrite Programmed back to Idle.
     global_state = next_phy_operation_1_state(global_state);
-    phy_operation = global_state;
-    assert_eq!((global_state, phy_operation), (4, 4));
+    assert_eq!(global_state, PhyRetainedState::Programmed);
 
-    // finish A: sees seq == 4, runs command 3 (global 4 -> 5), seq -> 2.
-    assert_eq!(phy_operation, 4);
-    assert_eq!(global_state, 4);
-    global_state = 5;
-    phy_operation = 2;
+    // finish A: runs command 3 and moves to Locked.
+    global_state = PhyRetainedState::Locked;
 
-    // start B (and any subsequent publish): stays locked at state 5.
-    assert_ne!(phy_operation, 3);
-    assert_eq!(next_phy_operation_1_state(global_state), 5);
+    // start B (and any subsequent publish): stays locked.
+    assert_eq!(
+        next_phy_operation_1_state(global_state),
+        PhyRetainedState::Locked
+    );
 }

@@ -96,7 +96,7 @@ pub fn publish_aggregate(
         .ok_or(ProbeBuildError::PipeSlotBusy)?;
     if !(2..=MAX_MEMBERS).contains(&count)
         || pipe >= 4
-        || members.iter().any(|id| id.get().flags.get() & 0x600 != 0)
+        || members.iter().any(|id| blocks_aggregation(id.get()))
     {
         return Err(ProbeBuildError::UnsupportedPublicationShape);
     }
@@ -193,7 +193,9 @@ pub fn publish_aggregate(
     // keeps the member at an HT rate.
     for member in members {
         let context = member.get();
-        context.flags.set(context.flags.get() | 0x20);
+        let mut flags = context.flags.get();
+        flags.aggregate = true;
+        context.flags.set(flags);
     }
 
     // Slot command: duration words (filled at publication), the shared PHY
@@ -234,13 +236,12 @@ pub fn publish_aggregate(
         phy_config,
         rate,
         stream.aggregate_length,
-        context.flags.get() & 8 != 0,
+        context.flags.get().two_stream,
     );
     context.frame_kind.set(0x0c);
     context.payload_base.set(payload);
     context.ack_duration.set(0xb4);
     context.total_airtime.set(u32::from(payload) + 0xb4 + 0x20);
-    context.flags.set(context.flags.get() | (1 << 26));
     pipe_record.slot(slot).reserve(first, 0x0c);
 
     record.reply.set(Some(reply));
@@ -386,7 +387,7 @@ fn resolve(record: &Record, delivered: u16) {
         .filter_map(|(id, status)| Some((id?, status?)))
     {
         let context = id.get();
-        let class_bits = ((context.flags.get() >> 18) & 0x0c) as u16;
+        let class_bits = context.flags.get().completion_class_bits();
         context
             .auxiliary_state
             .set(context.auxiliary_state.get() | class_bits);

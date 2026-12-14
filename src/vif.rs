@@ -534,7 +534,9 @@ fn activate(
         return Err(JoinStateError::Busy);
     }
     publish_sta(record, parameters.role);
-    crate::phy::state().retained_state.set(3);
+    crate::phy::state()
+        .retained_state
+        .set(crate::phy::PhyRetainedState::Idle);
     Ok(())
 }
 

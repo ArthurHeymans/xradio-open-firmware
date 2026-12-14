@@ -16,7 +16,7 @@ pub struct PhyRateWords {
 pub fn build_phy_rate_words(
     rate_index: u8,
     legacy_mode: u8,
-    tx_flags: u32,
+    tx_flags: TxFlags,
     request_flag_rate_bits: u8,
     rate_attribute: u8,
 ) -> PhyRateWords {
@@ -30,10 +30,10 @@ pub fn build_phy_rate_words(
     } else if rate_index < 0x0e {
         0x0800
     } else {
-        if tx_flags & 0x20 != 0 {
+        if tx_flags.aggregate {
             control = 6;
         }
-        if tx_flags & 0x08 != 0 { 0x1400 } else { 0x1000 }
+        if tx_flags.two_stream { 0x1400 } else { 0x1000 }
     };
     PhyRateWords {
         control,
@@ -64,11 +64,11 @@ pub(crate) fn finalize_aggregate_phy_control(
 }
 
 pub(crate) fn single_frame_secondary_command(
-    tx_flags: u32,
+    tx_flags: TxFlags,
     header_duration: u16,
     duration_slot: u8,
 ) -> u32 {
-    if tx_flags & 1 == 0 {
+    if !tx_flags.header_duration {
         0x2100_0000
             | packet_ram::encode_mac_packet_offset_u32(packet_ram::duration_word(usize::from(
                 duration_slot,
@@ -93,17 +93,17 @@ pub fn compute_single_frame_pas_timing(
     phy_config: u16,
     rate: u8,
     frame_length: u16,
-    flags: u32,
+    flags: TxFlags,
     ack_duration: u16,
     special_peer: bool,
 ) -> Option<SingleFramePasTiming> {
-    let stream = flags & 8 != 0;
+    let stream = flags.two_stream;
     let payload_length = frame_length.wrapping_add(4);
     let payload_base = crate::mac::base_airtime(phy_config, rate, payload_length, stream);
     let payload_extended = crate::mac::extended_airtime(phy_config, rate, payload_length, stream);
-    let (ack, frame_kind) = if flags & 0x0200 != 0 {
+    let (ack, frame_kind) = if flags.no_response {
         (0, 0xff)
-    } else if flags & 0x4000 != 0 {
+    } else if flags.expects_block_ack {
         (ack_duration, 0x0c)
     } else {
         (ack_duration, if special_peer { 0x0e } else { 0x11 })
@@ -194,12 +194,14 @@ pub(crate) fn validated_context_tx_frame(context: &TxContext) -> Option<TxFrameA
     validated_tx_frame(context.frame.get(), context.frame_length.get())
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Dot11HeaderShape {
     pub(crate) length: u32,
     pub(crate) qos_data: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn classify_dot11_header(frame_control: u16, legacy_eapol: bool) -> Dot11HeaderShape {
     let four_address = frame_control & 0x0300 == 0x0300;
     let qos_data = !legacy_eapol && frame_control & 0x008f == 0x0088;
@@ -329,6 +331,14 @@ pub(crate) fn build_frame_duration<M: Hw>(
 /// # Safety
 /// The frame must be in packet RAM and the PAS/low-MAC tables initialized.
 pub(crate) fn prepare_single_frame_pas_timing(context: &TxContext) -> Result<(), ProbeBuildError> {
+    let protection = context.protection.get().map(|timing| timing.kind);
+    prepare_single_frame_pas_timing_with(context, protection)
+}
+
+pub(crate) fn prepare_single_frame_pas_timing_with(
+    context: &TxContext,
+    protection: Option<Protection>,
+) -> Result<(), ProbeBuildError> {
     let interface = usize::from(context.interface.get());
     if interface > 2 {
         return Err(ProbeBuildError::InvalidInterface);
@@ -341,7 +351,7 @@ pub(crate) fn prepare_single_frame_pas_timing(context: &TxContext) -> Result<(),
     // The rate map index selects ACK timing only; the PHY rate words take the
     // WSM rate attribute (`request_flag_rate_bits`) unchanged. Writing the
     // index there changed healthy `0x5104....` words into `0x5107....`.
-    let airtimes = if flags & 0x4000 != 0 {
+    let airtimes = if flags.expects_block_ack {
         &low_mac.long_airtimes
     } else {
         &low_mac.short_airtimes
@@ -364,7 +374,7 @@ pub(crate) fn prepare_single_frame_pas_timing(context: &TxContext) -> Result<(),
     context.payload_base.set(timing.payload_base);
     context.total_airtime.set(timing.total_airtime);
     context.frame_kind.set(timing.frame_kind);
-    prepare_protection_timing(context, timing);
+    prepare_protection_timing(context, timing, protection);
     Ok(())
 }
 
@@ -417,7 +427,7 @@ pub(crate) fn emit_descriptor(
     )
     .ok_or(ProbeBuildError::PacketRamMismatch)?;
     let frame_control =
-        u32::from(context.frame_control.get()) | if tx_flags & 0x10 != 0 { 0x0800 } else { 0 };
+        u32::from(context.frame_control.get()) | if tx_flags.retried { 0x0800 } else { 0 };
     let mut word_index = 0_u32;
     let mut add = |word: u32| {
         write_u32(descriptor.word_unchecked(word_index) as usize, word);

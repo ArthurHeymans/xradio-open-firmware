@@ -13,6 +13,54 @@ use core::cell::Cell;
 
 use super::*;
 
+/// Per-frame TX flags that drive the PHY words, protection policy, retries,
+/// aggregation and completion reporting. Only bits the firmware reads are
+/// represented; the vendor write-only scratch bits are gone.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TxFlags {
+    /// The header's duration came from the host frame; do not rewrite it.
+    pub header_duration: bool,
+    /// Two-stream HT rate.
+    pub two_stream: bool,
+    /// At least one retry attempt has been made.
+    pub retried: bool,
+    /// Frame is published as an A-MPDU member.
+    pub aggregate: bool,
+    /// Group-addressed frame.
+    pub multicast: bool,
+    /// No response is expected (no ACK / no BlockAck).
+    pub no_response: bool,
+    /// A BlockAck response class is expected (BlockAckReq).
+    pub expects_block_ack: bool,
+    /// Vendor PAS bit 15: suppress the success-marker backoff reset.
+    pub suppress_success_backoff: bool,
+    /// Rate changed; rebuild the descriptor before rearming.
+    pub rebuild_rate: bool,
+    /// QoS ACK policy from the frame header.
+    pub ack_policy: u8,
+}
+
+impl TxFlags {
+    pub(crate) const fn new() -> Self {
+        Self {
+            header_duration: false,
+            two_stream: false,
+            retried: false,
+            aggregate: false,
+            multicast: false,
+            no_response: false,
+            expects_block_ack: false,
+            suppress_success_backoff: false,
+            rebuild_rate: false,
+            ack_policy: 0,
+        }
+    }
+
+    pub(crate) const fn completion_class_bits(self) -> u16 {
+        (self.ack_policy as u16) << 2
+    }
+}
+
 pub(crate) const HOST_CONTEXT_COUNT: usize = 30;
 pub(crate) const INTERNAL_CONTEXT_COUNT: usize = 3;
 const CONTEXT_COUNT: usize = HOST_CONTEXT_COUNT + INTERNAL_CONTEXT_COUNT;
@@ -103,9 +151,7 @@ pub(crate) struct TxContext {
     pub(crate) retry_policy: Cell<u8>,
     /// WSM TX flags bits 1..3, passed to the PHY rate words.
     pub(crate) request_flag_rate_bits: Cell<u8>,
-    /// Vendor frame flags (`tx_classify_hdr_len` classification, retry
-    /// state, batch position).
-    pub(crate) flags: Cell<u32>,
+    pub(crate) flags: Cell<TxFlags>,
     /// Admission time, for PAS expiry.
     pub(crate) submit_timer: Cell<u32>,
 
@@ -139,6 +185,16 @@ pub(crate) struct TxContext {
 
 pub(crate) const NO_AGGREGATE: u8 = 0xff;
 
+/// A frame with no response or an RTS prefix cannot join an aggregate.
+pub(crate) fn blocks_aggregation(context: &TxContext) -> bool {
+    let flags = context.flags.get();
+    flags.no_response
+        || context
+            .protection
+            .get()
+            .is_some_and(|timing| timing.kind == Protection::Rts)
+}
+
 impl TxContext {
     const fn new() -> Self {
         Self {
@@ -153,7 +209,7 @@ impl TxContext {
             tx_rate: Cell::new(0),
             retry_policy: Cell::new(0),
             request_flag_rate_bits: Cell::new(0),
-            flags: Cell::new(0),
+            flags: Cell::new(TxFlags::new()),
             submit_timer: Cell::new(0),
             ack_duration: Cell::new(0),
             payload_extended: Cell::new(0),

@@ -851,7 +851,7 @@ pub(super) fn encoded_gain_words(gain_code: u16, rssi_value: u16) -> (u32, u32) 
 ///
 /// SDD state, analog state, and the gain MMIO banks must be initialized.
 pub fn program_all_tx_gain_slots(power_tenths_dbm: i32) -> Result<(), GainProgrammingError> {
-    if self::state().calibration_stage.get() < 2 {
+    if !self::state().calibration_stage.get().is_ready() {
         return Ok(());
     }
     let profile = self::state().profile.get();
@@ -904,7 +904,7 @@ pub fn prepare_channel_calibration_cache() -> ChannelCalibrationRequirement {
         1 => &self::state().profile1_ready,
         _ => return ChannelCalibrationRequirement::UnsupportedProfile,
     };
-    if ready.get() != 0 {
+    if ready.get() {
         return ChannelCalibrationRequirement::AlreadyValid;
     }
     let default_correction = if profile == 0 { 0x0ece_0000 } else { 0 };
@@ -976,7 +976,7 @@ pub(super) fn begin_channel_transition(
         self::state().phase.get() == 2
             && self::state().profile.get() == 0
             && self::state().channel.get() == channel
-            && self::state().calibration_state.get() == 0
+            && !self::state().calibration_ready.get()
     };
     if !same_mode_channel {
         // First channel-switch path `thunk_16c92`: initialize the detector and
@@ -1029,7 +1029,7 @@ pub(super) fn begin_channel_transition(
     // First return from vendor `phy_cal_run_step_timed`: state 1, followed by
     // a 120-tick cooperative settle interval.
     {
-        self::state().calibration_state.set(0);
+        self::state().calibration_ready.set(false);
     };
     Ok(ChannelTransitionResult {
         divider,

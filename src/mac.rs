@@ -535,7 +535,7 @@ pub fn build_beacon_descriptor(
     let phy = crate::tx::build_phy_rate_words(
         rate,
         0,
-        0,
+        crate::tx::TxFlags::default(),
         0,
         RATE_ENCODING.get(usize::from(rate)).copied().unwrap_or(0),
     );
@@ -548,7 +548,7 @@ pub fn build_beacon_descriptor(
         // Duration 0.
         0x3200_0000,
         0x2900_0000 | packet_ram::encode_mac_packet_offset_u32(frame + 4),
-        crate::tx::single_frame_secondary_command(0, 0, sequence_slot),
+        crate::tx::single_frame_secondary_command(crate::tx::TxFlags::default(), 0, sequence_slot),
         0x0700_8400,
         0x4000_0000 | body.tx_payload_bus_address(0x007f_fffc).raw(),
         (u32::from(length - 0x20) & 0x0fff) << 12 | (body.raw() & 3),

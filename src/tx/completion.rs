@@ -235,32 +235,30 @@ impl SingleProbeMacBackend {
         };
         let try_count = context.try_count.get();
         let flags = context.flags.get();
+        let long_frame = flags.no_response
+            || context
+                .protection
+                .get()
+                .is_some_and(|timing| timing.kind == Protection::Rts);
         match resolve_head_retry_step(
             policy,
             rate,
             try_count,
-            (flags & 0x7ff) >> 9 != 0,
+            long_frame,
             context.interface.get(),
             context.access_category.get(),
         ) {
             crate::rate_policy::RetryStep::GiveUp => SingleTxRetryDecision::GiveUp,
             crate::rate_policy::RetryStep::Rearm { rate: next_rate } => {
-                let rate_changed = next_rate != rate && (flags & 0x20 == 0 || next_rate > 13);
-                let first_retry = flags & 0x10 == 0;
-                if first_retry || rate_changed {
+                let rate_changed = next_rate != rate && (!flags.aggregate || next_rate > 13);
+                if !flags.retried || rate_changed {
                     if rate_changed {
                         context.tx_rate.set(next_rate);
                     }
-                    context.flags.set(
-                        flags
-                            | 0x10
-                            | 0x0008_0000
-                            | if rate_changed && rate > 3 && next_rate < 4 {
-                                0x0004_0000
-                            } else {
-                                0
-                            },
-                    );
+                    let mut flags = flags;
+                    flags.retried = true;
+                    flags.rebuild_rate = true;
+                    context.flags.set(flags);
                 }
                 context.try_count.set(try_count.wrapping_add(1));
                 self.retry[retry_index].record_rearm();
@@ -394,7 +392,7 @@ pub(crate) fn complete_tx_pipe_slot(slot: LiveTxSlot, status: u16) {
         return;
     };
     let context = id.get();
-    let class_bits = ((context.flags.get() >> 18) & 0x0c) as u16;
+    let class_bits = context.flags.get().completion_class_bits();
     context
         .auxiliary_state
         .set(context.auxiliary_state.get() | class_bits);

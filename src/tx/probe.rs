@@ -150,15 +150,17 @@ pub fn prepare_probe_context(
     if rate == 0xff || crate::vif::rate_byte(if_id, 7).unwrap_or(0) < 3 {
         rate = crate::vif::rate_byte(if_id, 4).unwrap_or(0);
     }
-    let mut flags = 0x1000_u32;
-    if rate & 0x80 != 0 {
+    let two_stream = rate & 0x80 == 0;
+    if !two_stream {
         rate &= 0x7f;
-    } else {
-        flags |= 8;
     }
-    if read_u32(frame.address_1() as usize) & 1 != 0 {
-        flags |= 0x300;
-    }
+    let group = read_u32(frame.address_1() as usize) & 1 != 0;
+    let flags = TxFlags {
+        two_stream,
+        multicast: group,
+        no_response: group,
+        ..TxFlags::default()
+    };
 
     context.class.set(CLASS_INTERNAL);
     context.frame_length.set(probe.length as u16);
@@ -281,7 +283,11 @@ fn load_protected_host_frame(
 
 /// The request fields every host management frame takes over.
 #[cfg(target_arch = "arm")]
-fn apply_host_request(context: &TxContext, request: &crate::wsm::TxRequest<'_>, mut tx_flags: u32) {
+fn apply_host_request(
+    context: &TxContext,
+    request: &crate::wsm::TxRequest<'_>,
+    mut tx_flags: TxFlags,
+) {
     // The AC is selected through the four-entry WSM queue map, not the raw
     // WSM queue id. The WSM TX flags carry the PTA priority and the
     // retry-policy selector.
@@ -299,15 +305,13 @@ fn apply_host_request(context: &TxContext, request: &crate::wsm::TxRequest<'_>, 
         context.tx_rate.set(request.max_tx_rate);
     }
     if request.frame.get(4).is_some_and(|octet| octet & 1 != 0) {
-        tx_flags |= 0x300;
+        tx_flags.multicast = true;
+        tx_flags.no_response = true;
     }
     if request.ht_tx_parameters & 3 == 1 {
-        tx_flags |= 8;
+        tx_flags.two_stream = true;
     }
-    if request.flags & 1 != 0 {
-        tx_flags |= 0x0001_0000;
-    }
-    tx_flags |= (request.ht_tx_parameters >> 11) & 0xe0;
+    tx_flags.aggregate |= (request.ht_tx_parameters >> 11) & 0x20 != 0;
     context.flags.set(tx_flags);
 }
 
@@ -342,7 +346,7 @@ pub(crate) fn prepare_legacy_control_publication(
     // EAPOL after the keys are in (rekeying) is protected like any data.
     load_protected_host_frame(id, request.frame, crypto, if_id)?;
     let context = id.get();
-    apply_host_request(context, request, 0x0080_1000);
+    apply_host_request(context, request, TxFlags::default());
     if let Err(error) = prepare_single_frame_pas_timing(context) {
         contexts().free(id);
         return Err(error);
@@ -380,19 +384,13 @@ pub(crate) fn prepare_host_management_publication(
     // their final addresses and are restored byte for byte.
     let prepared_frame = &scratch.bytes[..scratch.length];
     load_protected_host_frame(id, prepared_frame, crypto, if_id)?;
-    let frame_control = u16::from_le_bytes([prepared_frame[0], prepared_frame[1]]);
     let context = id.get();
-    // `tx_lmac_req_submit` seeds bit 23, then `tx_classify_hdr_len` adds the
-    // direct-frame marker and multicast/no-ACK classification.
-    let mut tx_flags = 0x0080_1000_u32;
-    if !control && classify_dot11_header(frame_control, false).qos_data {
-        tx_flags |= 0x0040_0000;
-    }
+    let mut tx_flags = TxFlags::default();
     if control {
         // A BlockAckReq is answered with a compressed BlockAck after SIFS
         // (`frame_kind` 0x0c). Publishing it with no expected response leaves
         // it uncompleted and stalls the host's TID queue behind it.
-        tx_flags |= 0x4000;
+        tx_flags.expects_block_ack = true;
     }
     apply_host_request(context, request, tx_flags);
     // Recompute the airtime after replacing the probe template's rate, flags

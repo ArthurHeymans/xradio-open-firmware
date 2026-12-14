@@ -19,23 +19,54 @@ use tock_registers::interfaces::{ReadWriteable, Readable};
 use zerocopy::byteorder::little_endian::U16;
 use zerocopy::{Immutable, IntoBytes};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CalibrationStage {
+    Initial,
+    Started,
+    PatternReady,
+    Published,
+}
+
+impl CalibrationStage {
+    const fn is_ready(self) -> bool {
+        matches!(self, Self::PatternReady | Self::Published)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhyRetainedState {
+    Off,
+    Idle,
+    Programmed,
+    Locked,
+}
+
+impl PhyRetainedState {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Idle => 3,
+            Self::Programmed => 4,
+            Self::Locked => 5,
+        }
+    }
+}
+
 /// Software PHY state. The firmware is single-threaded and never takes
 /// interrupts, so plain `Cell`s give shared mutable access without locking.
 pub struct PhyState {
-    /// Always 2 once initialized (vendor mode-state byte).
-    pub mode_state: Cell<u8>,
     /// Band profile: 0 = 2.4 GHz, 1 = 5 GHz.
     pub profile: Cell<u8>,
     pub phase: Cell<u8>,
     pub channel: Cell<u16>,
     /// The profile's IQ correction has been calibrated.
-    pub profile0_ready: Cell<u8>,
-    pub profile1_ready: Cell<u8>,
-    pub profile0_state: Cell<u8>,
+    pub profile0_ready: Cell<bool>,
+    pub profile1_ready: Cell<bool>,
+    pub profile0_initialized: Cell<bool>,
     /// Primary IQ calibration has run; its shift state is then retained.
-    pub auxiliary_state: Cell<u8>,
-    pub calibration_stage: Cell<u8>,
-    pub calibration_state: Cell<u8>,
+    pub auxiliary_calibrated: Cell<bool>,
+    pub calibration_stage: Cell<CalibrationStage>,
+    pub calibration_ready: Cell<bool>,
     pub reference_khz: Cell<u32>,
     pub frequency_khz: Cell<u32>,
     pub measurement_shift_state: Cell<u32>,
@@ -46,8 +77,8 @@ pub struct PhyState {
     pub temperature_offset: Cell<i16>,
     /// Last accepted temperature measurement, milli-degrees.
     pub temperature: Cell<i32>,
-    /// PHY TX state: 3 idle, 4 TX programmed, 5 TX locked.
-    pub retained_state: Cell<u8>,
+    /// PHY TX state: idle, TX programmed, or TX locked.
+    pub retained_state: Cell<PhyRetainedState>,
     pub state_scale: Cell<i32>,
     pub threshold: Cell<i16>,
     /// The PLL divider last programmed (integer, fractional), its channel, and profile.
@@ -70,16 +101,15 @@ impl PhyState {
     /// Values vendor `0x16a38`/`0x198f2`/`0x16ca4` establish at startup.
     const fn startup() -> Self {
         Self {
-            mode_state: Cell::new(2),
             profile: Cell::new(0),
             phase: Cell::new(2),
             channel: Cell::new(7),
-            profile0_ready: Cell::new(0),
-            profile1_ready: Cell::new(0),
-            profile0_state: Cell::new(0),
-            auxiliary_state: Cell::new(0),
-            calibration_stage: Cell::new(0),
-            calibration_state: Cell::new(1),
+            profile0_ready: Cell::new(false),
+            profile1_ready: Cell::new(false),
+            profile0_initialized: Cell::new(false),
+            auxiliary_calibrated: Cell::new(false),
+            calibration_stage: Cell::new(CalibrationStage::Initial),
+            calibration_ready: Cell::new(true),
             reference_khz: Cell::new(26_000),
             frequency_khz: Cell::new(2_442_000),
             measurement_shift_state: Cell::new(0),
@@ -88,7 +118,7 @@ impl PhyState {
             temperature_denominator: Cell::new(1000),
             temperature_offset: Cell::new(0),
             temperature: Cell::new(48_000),
-            retained_state: Cell::new(0),
+            retained_state: Cell::new(PhyRetainedState::Off),
             state_scale: Cell::new(-1),
             threshold: Cell::new(0),
             pll_integer: Cell::new(0),
@@ -103,16 +133,17 @@ impl PhyState {
     /// Back to the startup values.
     fn reset(&self) {
         let startup = Self::startup();
-        self.mode_state.set(startup.mode_state.get());
         self.profile.set(startup.profile.get());
         self.phase.set(startup.phase.get());
         self.channel.set(startup.channel.get());
         self.profile0_ready.set(startup.profile0_ready.get());
         self.profile1_ready.set(startup.profile1_ready.get());
-        self.profile0_state.set(startup.profile0_state.get());
-        self.auxiliary_state.set(startup.auxiliary_state.get());
+        self.profile0_initialized
+            .set(startup.profile0_initialized.get());
+        self.auxiliary_calibrated
+            .set(startup.auxiliary_calibrated.get());
         self.calibration_stage.set(startup.calibration_stage.get());
-        self.calibration_state.set(startup.calibration_state.get());
+        self.calibration_ready.set(startup.calibration_ready.get());
         self.reference_khz.set(startup.reference_khz.get());
         self.frequency_khz.set(startup.frequency_khz.get());
         self.measurement_shift_state
@@ -429,9 +460,7 @@ fn apply_first_channel_detector_state() {
         (0x0abb_8388, 1),
     ];
     prepare_rf_mode0_stage();
-    if self::state().mode_state.get() == 2 {
-        apply_register_list(SUBSTATE);
-    }
+    apply_register_list(SUBSTATE);
     for (index, value) in EXPANDED.into_iter().enumerate() {
         write_u32(0x0abb_8300 + index * 4, u32::from(value));
     }
@@ -449,8 +478,8 @@ fn prepare_rf_mode0_stage() {
     rf_init_stage_a_mode0();
     rf_init_stage_b_mode0();
     rf_init_stage_c_mode0();
-    if self::state().profile0_state.get() == 0 {
-        self::state().profile0_state.set(2);
+    if !self::state().profile0_initialized.get() {
+        self::state().profile0_initialized.set(true);
         initialize_mac_core_mode0();
     }
 }
@@ -471,9 +500,7 @@ fn program_mode2_band_hardware() {
     // and selects bandwidth mode 2. The shared tail clears bit 4 for PHY
     // profile 2.
     control = (control & !2) | 4;
-    if self::state().mode_state.get() == 2 {
-        control &= !0x10;
-    }
+    control &= !0x10;
     write_u32(0x0abb_8004, control);
 }
 
@@ -483,22 +510,26 @@ fn program_scan_receive_band() {
     // Profile byte +2 remains zero for the 2.4 GHz synth/calibration path.
     self::state().profile.set(0);
     self::state().phase.set(2);
-    self::state().calibration_stage.set(3);
-    self::state().calibration_state.set(1);
+    self::state()
+        .calibration_stage
+        .set(CalibrationStage::Published);
+    self::state().calibration_ready.set(true);
     program_mode2_band_hardware();
 }
 
 fn publish_completed_receive_state() {
     // The active channel path leaves the PHY controller running at
     // 0x0ac80064 == 1. Writing 0x10 here is vendor radio-stop behavior.
-    self::state().calibration_stage.set(3);
+    self::state()
+        .calibration_stage
+        .set(CalibrationStage::Published);
 
     let mut state = self::state().retained_state.get();
-    if state != 5 {
-        state = 3;
+    if state != PhyRetainedState::Locked {
+        state = PhyRetainedState::Idle;
         self::state().retained_state.set(state);
     }
-    crate::tx::set_phy_operation(state);
+    crate::tx::set_phy_operation(state.code());
 }
 
 /// A station's doze: the receiver off (vendor `phy_enter_state3`), then the
@@ -518,7 +549,7 @@ pub fn doze_receiver() -> bool {
     start_scan_stop_calibration_state();
     // The PHY must come back through RF initialization, not the
     // same-channel shortcut.
-    self::state().calibration_state.set(1);
+    self::state().calibration_ready.set(true);
     true
 }
 
@@ -576,7 +607,7 @@ pub fn advance_awake_station_tx() -> bool {
     // the accepted class-6 publication versus the refused class-0 one shows
     // the working path publishes with retained state 5, so forcing it to 3
     // here put the PHY into a configuration the MAC does not accept.
-    if retained_state != 0 {
+    if retained_state != PhyRetainedState::Off {
         crate::mac::reprogram_after_channel();
     }
     state != crate::mac::ReceiverState::Dozing || set_packet_receive_enabled(true, 100_000)
@@ -587,10 +618,12 @@ pub fn advance_awake_station_tx() -> bool {
 #[cfg(target_arch = "arm")]
 pub fn start_scan_stop_calibration_state() {
     reg_write(0x0ac8_0064, 0x10);
-    self::state().calibration_stage.set(1);
+    self::state()
+        .calibration_stage
+        .set(CalibrationStage::Started);
     if self::state().phase.get() == 3 {
-        self::state().profile1_ready.set(0);
-        self::state().calibration_state.set(1);
+        self::state().profile1_ready.set(false);
+        self::state().calibration_ready.set(true);
     }
 }
 
@@ -653,7 +686,7 @@ pub fn initialize_mac_software_state() {
     phy.silicon_variant.set(detect_rf_silicon_variant());
     // Vendor startup mode bit 1 clears the profile-one compatibility flag.
     phy.profile1_ready
-        .set(u8::from(crate::platform::startup_mode() & 2 == 0));
+        .set(crate::platform::startup_mode() & 2 == 0);
     // Vendor 0x16ca4 derives the temperature conversion from remap window two.
     let (denominator, offset) = derive_remap_timing(crate::platform::remap_window(2));
     phy.temperature_denominator.set(denominator as i16);

@@ -97,9 +97,9 @@ pub(crate) fn resolve_head_retry_step(
 pub(crate) const fn success_marker_resets_backoff(
     pipe_state: PipeState,
     retry_rate: u8,
-    control_bits: u32,
+    flags: TxFlags,
 ) -> bool {
-    matches!(pipe_state, PipeState::Armed) && retry_rate == 0xff && control_bits & (1 << 15) == 0
+    matches!(pipe_state, PipeState::Armed) && retry_rate == 0xff && !flags.suppress_success_backoff
 }
 
 /// Re-arm one non-aggregate frame after a retry event (`0x97de..0x9a2e`):
@@ -119,11 +119,13 @@ pub(crate) fn rearm_single_frame(live: LiveTxSlot, pending_mask: u32) {
     let context = live.context.get();
 
     let flags = context.flags.get();
-    if flags & 0x0008_0000 != 0 {
+    if flags.rebuild_rate {
         if is_aggregate_slot(live.pipe, live.slot) {
             // An aggregate is retried whole at its rate; rebuilding would
             // replace it with its first member.
-            context.flags.set(flags & !0x000c_0000);
+            let mut flags = flags;
+            flags.rebuild_rate = false;
+            context.flags.set(flags);
         } else {
             rebuild_rate_descriptor(live);
         }
@@ -145,7 +147,7 @@ pub(crate) fn rearm_single_frame(live: LiveTxSlot, pending_mask: u32) {
         // takes the simple fallback: clear only the current command-mask bit
         // and acknowledge, without forcing producer to follow the hardware
         // cursor.
-        if flags & (1 << 15) != 0 {
+        if flags.suppress_success_backoff {
             terminal_probe_backend_fault(pipe_index);
         }
     } else if context.frame_kind.get() != 0xff {
@@ -176,7 +178,9 @@ pub(crate) fn rebuild_rate_descriptor(live: LiveTxSlot) {
     {
         terminal_probe_backend_fault(live.pipe);
     }
-    context.flags.set(context.flags.get() & !0x000c_0000);
+    let mut flags = context.flags.get();
+    flags.rebuild_rate = false;
+    context.flags.set(flags);
 }
 
 /// Rebuild the failed exchange's commands without publishing new FIFO entries.
@@ -192,7 +196,9 @@ fn rearm_protected_pair(live: LiveTxSlot, pending_mask: u32) -> bool {
         terminal_probe_backend_fault(live.pipe);
     }
     if live.slot == data_slot {
-        context.flags.set(context.flags.get() | 0x10);
+        let mut flags = context.flags.get();
+        flags.retried = true;
+        context.flags.set(flags);
     }
     if prepare_single_frame_pas_timing(context).is_err() {
         return false;
@@ -202,7 +208,9 @@ fn rearm_protected_pair(live: LiveTxSlot, pending_mask: u32) -> bool {
         .get()
         .is_some_and(|timing| timing.kind == Protection::Rts || context.tx_rate.get() > 3);
     if !replay_prefix {
-        context.flags.set(context.flags.get() & !(1 << 15));
+        let mut flags = context.flags.get();
+        flags.suppress_success_backoff = false;
+        context.flags.set(flags);
     }
     if live.slot == data_slot && emit_descriptor(context, live.command() + 0x0c).is_err() {
         return false;
@@ -215,7 +223,9 @@ fn rearm_protected_pair(live: LiveTxSlot, pending_mask: u32) -> bool {
     {
         return false;
     }
-    context.flags.set(context.flags.get() & !0x000c_0000);
+    let mut flags = context.flags.get();
+    flags.rebuild_rate = false;
+    context.flags.set(flags);
     execute_protected_retry(
         &mut Mmio,
         pipes,

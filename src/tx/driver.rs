@@ -520,7 +520,7 @@ impl HostTxDriver {
                 continue;
             }
             let aggregatable = context.get().tx_rate.get() >= 14
-                && context.get().flags.get() & 0x600 == 0
+                && !tx::blocks_aggregation(context.get())
                 && context.get().try_count.get() < tx::aggregate::AGGREGATE_ATTEMPTS
                 && tx::block_ack_stream(context).is_some_and(|(stream, _)| {
                     engine
@@ -530,7 +530,7 @@ impl HostTxDriver {
                         .is_some()
                 });
             candidate_pipes[index] = Some(pipe);
-            standalone[index] = context.get().flags.get() & 0x200 != 0
+            standalone[index] = context.get().flags.get().no_response
                 || context.get().protection.get().is_some()
                 || aggregatable;
             candidate_order[ready_count] = index;
@@ -766,7 +766,7 @@ impl HostTxDriver {
             return false;
         };
         if rate < 14
-            || head_context.flags.get() & 0x600 != 0
+            || tx::blocks_aggregation(head_context)
             || crate::mac::low_mac().receive_gate.get()
         {
             return false;
@@ -782,7 +782,7 @@ impl HostTxDriver {
         let mut joins = |id: tx::ContextId| {
             let context = id.get();
             wire.append(context.frame_length.get(), selector) <= budget
-                && context.flags.get() & 0x600 == 0
+                && !tx::blocks_aggregation(context)
                 && context.try_count.get() < tx::aggregate::AGGREGATE_ATTEMPTS
                 && context.tx_rate.get() == rate
                 && context.interface.get() == interface

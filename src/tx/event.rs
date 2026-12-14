@@ -489,8 +489,8 @@ pub fn set_phy_operation(state: u8) {
 /// the programmed TX PHY.
 pub fn dispatch_phy_command_3() {
     let global_state = &crate::phy::state().retained_state;
-    if global_state.get() == 4 {
-        global_state.set(5);
+    if global_state.get() == crate::phy::PhyRetainedState::Programmed {
+        global_state.set(crate::phy::PhyRetainedState::Locked);
     }
 }
 
@@ -500,9 +500,9 @@ pub fn dispatch_phy_command_3() {
 ///
 /// # Safety
 /// The PHY MMIO blocks must be exclusively owned.
-pub fn dispatch_phy_command_2() -> u8 {
+pub fn dispatch_phy_command_2() -> crate::phy::PhyRetainedState {
     let global_state = &crate::phy::state().retained_state;
-    if global_state.get() != 5 {
+    if global_state.get() != crate::phy::PhyRetainedState::Locked {
         {
             write_u32(0x0abb_8004, read_u32(0x0abb_8004) | 0x800);
             write_u32(0x0abb_8014, 0x0014_00c8);
@@ -514,7 +514,7 @@ pub fn dispatch_phy_command_2() -> u8 {
             write_u32(0x0abb_800c, control & !0x3040);
             write_u32(0x0abb_800c, control | 0x00e4_0e20);
         }
-        global_state.set(4);
+        global_state.set(crate::phy::PhyRetainedState::Programmed);
     }
     global_state.get()
 }
@@ -522,11 +522,16 @@ pub fn dispatch_phy_command_2() -> u8 {
 /// Next `(global_state, phy_operation)` for command 1 (`pac_phy_start_op`):
 /// enter state 3 unless a TX PHY transition is already in flight (`4`, waiting
 /// for command 3 on TX completion) or already locked (`5`).
-pub(crate) const fn next_phy_operation_1_state(global_state: u8) -> u8 {
-    if matches!(global_state, 4 | 5) {
+pub(crate) const fn next_phy_operation_1_state(
+    global_state: crate::phy::PhyRetainedState,
+) -> crate::phy::PhyRetainedState {
+    if matches!(
+        global_state,
+        crate::phy::PhyRetainedState::Programmed | crate::phy::PhyRetainedState::Locked
+    ) {
         global_state
     } else {
-        3
+        crate::phy::PhyRetainedState::Idle
     }
 }
 
@@ -541,7 +546,7 @@ pub fn start_phy_operation_1() {
     let global_state = &crate::phy::state().retained_state;
     let next = next_phy_operation_1_state(global_state.get());
     global_state.set(next);
-    SEQUENCING.phy_operation.set(next);
+    SEQUENCING.phy_operation.set(next.code());
     // The vendor also starts a 10 s PHY operation timeout here. Nothing in
     // this firmware handles its expiry, and timer 1 wakes the main loop.
 }
@@ -636,14 +641,16 @@ pub(crate) fn service_pipe_tx_start(pipe: u8) {
         record.slot(current).state.set(SlotState::Started);
         record.progressed();
         let context = live_slot.context.get();
-        if SEQUENCING.phy_operation.get() == 3 && dispatch_phy_command_2() == 4 {
+        if SEQUENCING.phy_operation.get() == 3
+            && dispatch_phy_command_2() == crate::phy::PhyRetainedState::Programmed
+        {
             SEQUENCING.phy_operation.set(4);
         }
 
         if record.state.get() == PipeState::Armed
             && record.slot(current).prefix.get().is_none()
             && context.frame_control.get() & 0x0f != 4
-            && context.flags.get() & 1 == 0
+            && !context.flags.get().header_duration
         {
             let rate = context.duration_slot.get();
             if usize::from(rate) >= packet_ram::DURATION_WORD_COUNT {
@@ -654,7 +661,9 @@ pub(crate) fn service_pipe_tx_start(pipe: u8) {
                 crate::halt_always!();
             };
             write_u16(header.sequence_control() as usize, duration);
-            context.flags.set(context.flags.get() | 1);
+            let mut flags = context.flags.get();
+            flags.header_duration = true;
+            context.flags.set(flags);
             SEQUENCING.sequence_pending.set(true);
             SEQUENCING.sequence_slot.set(rate);
         }
