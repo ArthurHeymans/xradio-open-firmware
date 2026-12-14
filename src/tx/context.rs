@@ -8,10 +8,57 @@
 //! (class 6: probes and host management frames), each with its own packet-RAM
 //! buffer. A [`ContextId`] names a slab entry.
 
-use crate::global::Global;
 use core::cell::Cell;
 
 use super::*;
+
+/// Per-frame TX flags that drive the PHY words, protection policy, retries,
+/// aggregation and completion reporting. Only bits the firmware reads are
+/// represented; the vendor write-only scratch bits are gone.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TxFlags {
+    /// The header's duration came from the host frame; do not rewrite it.
+    pub header_duration: bool,
+    /// Two-stream HT rate.
+    pub two_stream: bool,
+    /// At least one retry attempt has been made.
+    pub retried: bool,
+    /// Frame is published as an A-MPDU member.
+    pub aggregate: bool,
+    /// Group-addressed frame.
+    pub multicast: bool,
+    /// No response is expected (no ACK / no BlockAck).
+    pub no_response: bool,
+    /// A BlockAck response class is expected (BlockAckReq).
+    pub expects_block_ack: bool,
+    /// Vendor PAS bit 15: suppress the success-marker backoff reset.
+    pub suppress_success_backoff: bool,
+    /// Rate changed; rebuild the descriptor before rearming.
+    pub rebuild_rate: bool,
+    /// QoS ACK policy from the frame header.
+    pub ack_policy: u8,
+}
+
+impl TxFlags {
+    pub(crate) const fn new() -> Self {
+        Self {
+            header_duration: false,
+            two_stream: false,
+            retried: false,
+            aggregate: false,
+            multicast: false,
+            no_response: false,
+            expects_block_ack: false,
+            suppress_success_backoff: false,
+            rebuild_rate: false,
+            ack_policy: 0,
+        }
+    }
+
+    pub(crate) const fn completion_class_bits(self) -> u16 {
+        (self.ack_policy as u16) << 2
+    }
+}
 
 pub(crate) const HOST_CONTEXT_COUNT: usize = 30;
 pub(crate) const INTERNAL_CONTEXT_COUNT: usize = 3;
@@ -75,10 +122,6 @@ impl ContextId {
     pub const fn index(self) -> usize {
         self.0 as usize
     }
-
-    pub(crate) fn get(self) -> &'static TxContext {
-        &contexts().all[usize::from(self.0)]
-    }
 }
 
 pub(crate) struct TxContext {
@@ -103,9 +146,7 @@ pub(crate) struct TxContext {
     pub(crate) retry_policy: Cell<u8>,
     /// WSM TX flags bits 1..3, passed to the PHY rate words.
     pub(crate) request_flag_rate_bits: Cell<u8>,
-    /// Vendor frame flags (`tx_classify_hdr_len` classification, retry
-    /// state, batch position).
-    pub(crate) flags: Cell<u32>,
+    pub(crate) flags: Cell<TxFlags>,
     /// Admission time, for PAS expiry.
     pub(crate) submit_timer: Cell<u32>,
 
@@ -139,6 +180,16 @@ pub(crate) struct TxContext {
 
 pub(crate) const NO_AGGREGATE: u8 = 0xff;
 
+/// A frame with no response or an RTS prefix cannot join an aggregate.
+pub(crate) fn blocks_aggregation(context: &TxContext) -> bool {
+    let flags = context.flags.get();
+    flags.no_response
+        || context
+            .protection
+            .get()
+            .is_some_and(|timing| timing.kind == Protection::Rts)
+}
+
 impl TxContext {
     const fn new() -> Self {
         Self {
@@ -153,7 +204,7 @@ impl TxContext {
             tx_rate: Cell::new(0),
             retry_policy: Cell::new(0),
             request_flag_rate_bits: Cell::new(0),
-            flags: Cell::new(0),
+            flags: Cell::new(TxFlags::new()),
             submit_timer: Cell::new(0),
             ack_duration: Cell::new(0),
             payload_extended: Cell::new(0),
@@ -178,6 +229,20 @@ impl TxContext {
     }
 }
 
+/// Exclusive lease on the last internal context's packet-RAM buffer for AP
+/// beaconing. Returned via [`TxEngine::release_beacon_buffer`].
+#[must_use]
+#[derive(Debug)]
+pub struct BeaconLease {
+    buffer: u32,
+}
+
+impl BeaconLease {
+    pub const fn buffer(&self) -> u32 {
+        self.buffer
+    }
+}
+
 pub(crate) struct Contexts {
     all: [TxContext; CONTEXT_COUNT],
     /// Contexts queued for or owned by the MAC.
@@ -187,23 +252,25 @@ pub(crate) struct Contexts {
     beacon_reserved: Cell<bool>,
 }
 
-static CONTEXTS: Global<Contexts> = Global::new(Contexts {
-    all: [const { TxContext::new() }; CONTEXT_COUNT],
-    active_pas: Cell::new(0),
-    beacon_reserved: Cell::new(false),
-});
-
 /// Room for a frame in an internal context's buffer.
 pub(crate) const INTERNAL_FRAME_CAPACITY: usize = TX_BUFFER_SIZE - 0x40;
 
-pub(crate) fn contexts() -> &'static Contexts {
-    &CONTEXTS
-}
-
 impl Contexts {
+    pub(crate) const fn new() -> Self {
+        Self {
+            all: [const { TxContext::new() }; CONTEXT_COUNT],
+            active_pas: Cell::new(0),
+            beacon_reserved: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn get(&self, id: ContextId) -> &TxContext {
+        &self.all[usize::from(id.0)]
+    }
+
     fn allocate(&self, ids: impl Iterator<Item = ContextId>) -> Option<ContextId> {
-        let id = ids.into_iter().find(|id| id.get().is_free())?;
-        id.get().terminal_status.set(STATUS_PENDING);
+        let id = ids.into_iter().find(|&id| self.get(id).is_free())?;
+        self.get(id).terminal_status.set(STATUS_PENDING);
         Some(id)
     }
 
@@ -219,33 +286,37 @@ impl Contexts {
 
     /// The beacon's packet-RAM frame buffer, reserved until
     /// [`Self::release_beacon_buffer`]; `None` while its context is in use.
-    pub(crate) fn reserve_beacon_buffer(&self) -> Option<u32> {
+    pub(crate) fn reserve_beacon_buffer(&self) -> Option<BeaconLease> {
         let id = ContextId::internal(INTERNAL_CONTEXT_COUNT - 1)?;
-        if !self.beacon_reserved.get() && !id.get().is_free() {
+        if self.beacon_reserved.get() || !self.get(id).is_free() {
             return None;
         }
         self.beacon_reserved.set(true);
-        Some(internal_frame_address(id))
+        Some(BeaconLease {
+            buffer: internal_frame_address(id),
+        })
     }
 
-    pub(crate) fn release_beacon_buffer(&self) {
+    pub(crate) fn release_beacon_buffer(&self, _lease: BeaconLease) {
         self.beacon_reserved.set(false);
     }
 
     /// Takes a free internal context, pointed at its packet-RAM buffer.
     pub(crate) fn allocate_internal(&self) -> Option<ContextId> {
         let id = self.allocate(self.internal_ids())?;
-        id.get().frame.set(internal_frame_address(id));
+        self.get(id).frame.set(internal_frame_address(id));
         Some(id)
     }
 
     /// Returns a context to its pool.
     pub(crate) fn free(&self, id: ContextId) {
-        id.get().terminal_status.set(STATUS_FREE);
+        self.get(id).terminal_status.set(STATUS_FREE);
     }
 
     pub(crate) fn internal_in_use(&self) -> usize {
-        self.internal_ids().filter(|id| !id.get().is_free()).count()
+        self.internal_ids()
+            .filter(|&id| !self.get(id).is_free())
+            .count()
     }
 }
 

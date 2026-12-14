@@ -23,13 +23,14 @@ impl ProtectionPolicy {
         frame_control: u16,
         length: u16,
         rate: u8,
-        flags: u32,
+        flags: TxFlags,
     ) -> Option<Protection> {
         if frame_control & 0x0c == 4 {
             return None;
         }
         if frame_control & 0x0c == 8
-            && flags & 0x300 == 0
+            && !flags.multicast
+            && !flags.no_response
             && u32::from(length) + 4 > self.rts_threshold
         {
             Some(Protection::Rts)
@@ -48,23 +49,6 @@ pub enum Protection {
 }
 
 impl Protection {
-    pub(crate) const fn flag(self) -> u32 {
-        match self {
-            Self::Rts => 0x400,
-            Self::CtsToSelf => 0x800,
-        }
-    }
-
-    pub(crate) const fn from_flags(flags: u32) -> Option<Self> {
-        if flags & 0x400 != 0 {
-            Some(Self::Rts)
-        } else if flags & 0x800 != 0 {
-            Some(Self::CtsToSelf)
-        } else {
-            None
-        }
-    }
-
     pub(crate) const fn expected_status(self) -> u8 {
         match self {
             Self::Rts => 6,
@@ -128,32 +112,37 @@ fn protection_rate(fallback: u8, non_erp: bool) -> u8 {
 
 #[cfg(target_arch = "arm")]
 pub(crate) fn apply_protection_policy(
+    contexts: &Contexts,
     id: ContextId,
     policy: ProtectionPolicy,
 ) -> Result<(), ProbeBuildError> {
-    let context = id.get();
+    let context = contexts.get(id);
     let protection = policy.select(
         context.frame_control.get(),
         context.frame_length.get(),
         context.tx_rate.get(),
         context.flags.get(),
     );
-    let flags = (context.flags.get() & !0x0c00) | protection.map_or(0, Protection::flag);
     // PAS-queued frames already have timing. Avoid repeating software airtime
     // divisions in the default unprotected scheduler path.
-    if flags == context.flags.get() && context.erp_protection.get() == policy.non_erp {
+    if protection == context.protection.get().map(|timing| timing.kind)
+        && context.erp_protection.get() == policy.non_erp
+    {
         return Ok(());
     }
-    context.flags.set(flags);
     // Retain the ERP constraint for retries whose data rate changes.
     context.erp_protection.set(policy.non_erp);
-    prepare_single_frame_pas_timing(context)
+    prepare_single_frame_pas_timing_with(context, protection)
 }
 
-pub(crate) fn prepare_protection_timing(context: &TxContext, data: SingleFramePasTiming) {
+pub(crate) fn prepare_protection_timing(
+    context: &TxContext,
+    data: SingleFramePasTiming,
+    protection: Option<Protection>,
+) {
     let low_mac = crate::mac::low_mac();
     let pas = low_mac.pas(context.interface.get());
-    let timing = Protection::from_flags(context.flags.get()).map(|kind| {
+    let timing = protection.map(|kind| {
         let fallback = pas
             .rate_map
             .get(usize::from(context.tx_rate.get()))
@@ -177,12 +166,16 @@ pub(crate) fn prepare_protection_timing(context: &TxContext, data: SingleFramePa
 /// Vendor's kind-1 aggregate branch omits CTS-to-self (but not RTS).
 /// Queued/retried singles recover their policy at the reservation boundary.
 pub(crate) fn omit_aggregate_cts(context: &TxContext) -> bool {
-    if context.flags.get() & 0x400 != 0 {
+    if context
+        .protection
+        .get()
+        .is_some_and(|timing| timing.kind == Protection::Rts)
+    {
         return false;
     }
-    context
-        .flags
-        .set(context.flags.get() & !(0x800 | (1 << 15)));
+    let mut flags = context.flags.get();
+    flags.suppress_success_backoff = false;
+    context.flags.set(flags);
     context.protection.set(None);
     context
         .total_airtime
@@ -203,7 +196,7 @@ fn commands(
     let phy = build_phy_rate_words(
         timing.rate,
         0,
-        0,
+        TxFlags::default(),
         request_bits,
         crate::mac::RATE_ENCODING[rate],
     );
@@ -270,7 +263,7 @@ pub(crate) fn emit_protection_descriptor(
 /// Both slots are staged before one trigger/GO, including when the ring wraps.
 pub(crate) fn execute_protected_publication<M: Hw>(
     mmio: &mut M,
-    pipes: &Pipes,
+    mac: &MacTx,
     pipe: u8,
     data_slot: u8,
     context: ContextId,
@@ -282,7 +275,7 @@ pub(crate) fn execute_protected_publication<M: Hw>(
     ] {
         execute_single_probe_publication(
             mmio,
-            pipes,
+            mac,
             SingleProbePublicationInput {
                 pipe,
                 slot,
@@ -291,7 +284,7 @@ pub(crate) fn execute_protected_publication<M: Hw>(
             },
         );
     }
-    if !finalize_staged_pipe(mmio, pipes, pipe, prefix_slot, data_slot) {
+    if !finalize_staged_pipe(mmio, &mac.pipes, pipe, prefix_slot, data_slot) {
         crate::halt_always!();
     }
 }
@@ -312,12 +305,13 @@ pub(crate) fn protected_retry_cursor(cursor: u32, current: u8, prefix: u8) -> u3
 /// An RTS retry clears one pending bit; a data retry can rewind its prefix.
 pub(crate) fn execute_protected_retry<M: Hw>(
     mmio: &mut M,
-    pipes: &Pipes,
+    mac: &MacTx,
     pipe_index: u8,
     id: ContextId,
     pending_mask: u32,
     replay_prefix: bool,
 ) {
+    let pipes = &mac.pipes;
     let pipe = pipes.pipe(pipe_index);
     let Some(ring) = pipe.hardware_ring(pipe_index) else {
         crate::halt_always!()
@@ -325,7 +319,7 @@ pub(crate) fn execute_protected_retry<M: Hw>(
     let current = pipe.current.get();
     let data_slot = pipe.last.get();
     let prefix_slot = data_slot.wrapping_sub(1) & 3;
-    let context = id.get();
+    let context = mac.context(id);
     let Some(timing) = context.protection.get() else {
         crate::halt_always!()
     };
@@ -342,6 +336,7 @@ pub(crate) fn execute_protected_retry<M: Hw>(
         packet_ram::tx_command(usize::from(pipe_index), usize::from(prefix_slot)) as u32;
     build_frame_duration(
         mmio,
+        &mac.retry_random,
         prefix_command,
         context,
         timing.kind == Protection::Rts,
@@ -357,7 +352,13 @@ pub(crate) fn execute_protected_retry<M: Hw>(
     if current == data_slot {
         let command =
             packet_ram::tx_command(usize::from(pipe_index), usize::from(data_slot)) as u32;
-        build_single_frame_duration(mmio, command, context, context.frame_kind.get() != 0xff);
+        build_single_frame_duration(
+            mmio,
+            &mac.retry_random,
+            command,
+            context,
+            context.frame_kind.get() != 0xff,
+        );
         if context.frame_kind.get() != 0xff {
             let flags = mmio.read(command + 4) | (u32::from(context.frame_kind.get()) + 0x80);
             mmio.write(command + 4, flags);
@@ -420,16 +421,29 @@ mod tests {
             rts_threshold: 300,
             non_erp: true,
         };
-        assert_eq!(policy.select(8, 296, 0, 0), None);
-        assert_eq!(policy.select(8, 297, 0, 0), Some(Protection::Rts));
-        assert_eq!(policy.select(8, 1000, 21, 0), Some(Protection::Rts));
+        let flags = TxFlags::default();
+        assert_eq!(policy.select(8, 296, 0, flags), None);
+        assert_eq!(policy.select(8, 297, 0, flags), Some(Protection::Rts));
+        assert_eq!(policy.select(8, 1000, 21, flags), Some(Protection::Rts));
         assert_eq!(
-            policy.select(8, 1000, 21, 0x300),
+            policy.select(
+                8,
+                1000,
+                21,
+                TxFlags {
+                    multicast: true,
+                    no_response: true,
+                    ..flags
+                }
+            ),
             Some(Protection::CtsToSelf)
         );
-        assert_eq!(policy.select(0, 1000, 6, 0), Some(Protection::CtsToSelf));
-        assert_eq!(policy.select(0x84, 20, 6, 0), None);
-        assert_eq!(ProtectionPolicy::DISABLED.select(8, 1500, 21, 0), None);
+        assert_eq!(
+            policy.select(0, 1000, 6, flags),
+            Some(Protection::CtsToSelf)
+        );
+        assert_eq!(policy.select(0x84, 20, 6, flags), None);
+        assert_eq!(ProtectionPolicy::DISABLED.select(8, 1500, 21, flags), None);
     }
 
     #[test]

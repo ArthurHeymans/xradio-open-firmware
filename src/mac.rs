@@ -56,6 +56,14 @@ impl Pas {
 
 pub(crate) const PAS_COUNT: usize = 3;
 
+/// Receiver power state tracked for the PHY/MAC handoff.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReceiverState {
+    Off,
+    Dozing,
+    Receiving,
+}
+
 /// Low-MAC state shared by the channel, JOIN and TX paths.
 pub(crate) struct LowMac {
     pub(crate) pas: [Pas; PAS_COUNT],
@@ -76,10 +84,9 @@ pub(crate) struct LowMac {
     /// Response selector (register 0x0a04).
     pub(crate) beacon_selector: Cell<u32>,
     pub(crate) current_channel: Cell<u16>,
-    /// Bit 0: packet receive disabled.
-    pub(crate) receive_gate: Cell<u8>,
-    /// 1 stopped .. 4 receiving.
-    pub(crate) receive_state: Cell<u8>,
+    /// Packet receive is disabled until the PHY resumes it.
+    pub(crate) receive_gate: Cell<bool>,
+    pub(crate) receive_state: Cell<ReceiverState>,
     /// Station MAC addresses of the two operating interfaces.
     pub(crate) own_mac: [[Cell<u8>; 6]; 2],
 }
@@ -99,8 +106,8 @@ impl LowMac {
             mode: Cell::new(0),
             beacon_selector: Cell::new(0),
             current_channel: Cell::new(0),
-            receive_gate: Cell::new(0),
-            receive_state: Cell::new(0),
+            receive_gate: Cell::new(false),
+            receive_state: Cell::new(ReceiverState::Off),
             own_mac: [const { [const { Cell::new(0) }; 6] }; 2],
         }
     }
@@ -528,7 +535,7 @@ pub fn build_beacon_descriptor(
     let phy = crate::tx::build_phy_rate_words(
         rate,
         0,
-        0,
+        crate::tx::TxFlags::default(),
         0,
         RATE_ENCODING.get(usize::from(rate)).copied().unwrap_or(0),
     );
@@ -541,7 +548,7 @@ pub fn build_beacon_descriptor(
         // Duration 0.
         0x3200_0000,
         0x2900_0000 | packet_ram::encode_mac_packet_offset_u32(frame + 4),
-        crate::tx::single_frame_secondary_command(0, 0, sequence_slot),
+        crate::tx::single_frame_secondary_command(crate::tx::TxFlags::default(), 0, sequence_slot),
         0x0700_8400,
         0x4000_0000 | body.tx_payload_bus_address(0x007f_fffc).raw(),
         (u32::from(length - 0x20) & 0x0fff) << 12 | (body.raw() & 3),
@@ -861,7 +868,7 @@ pub fn reprogram_after_channel() {
     save_register_context();
 }
 
-fn rebuild_pipe_state() {
+fn rebuild_pipe_state(pipes: &crate::tx::Pipes) {
     // `prepare_packet_dma` already programmed these once, before MAC core
     // enable, which is where vendor's `mac_hw_init_pipes` does it and the only
     // time vendor does it (`annotated-main.c:18541-18587`). Repeating it here
@@ -886,7 +893,7 @@ fn rebuild_pipe_state() {
     }
     for (index, descriptor) in descriptors.into_iter().enumerate() {
         let slot = ((read_u32(descriptor + 0x20) & 0x07ff_ffff) >> 24) as u8;
-        crate::tx::pipes().reset(index as u8, slot, descriptor as u32);
+        pipes.reset(index as u8, slot, descriptor as u32);
     }
     write_u32(crate::platform::mac_register(0x0e8c), 0xbf);
     let list = packet_ram::automatic_response_list().start;
@@ -901,8 +908,8 @@ fn rebuild_pipe_state() {
 /// be prepared for hardware ownership.
 ///
 /// Packet DMA and the four hardware pipe blocks must already be initialized.
-pub fn initialize_tx_pipe_state() {
-    rebuild_pipe_state();
+pub fn initialize_tx_pipe_state(engine: &crate::tx::TxEngine) {
+    rebuild_pipe_state(engine.pipes());
     // Vendor packet-controller startup publishes both global retry timing
     // terms. The second survives retained startup on this target, while the
     // first otherwise remains zero and shortens every retry by 18 us.
@@ -939,7 +946,7 @@ pub fn begin_unjoined_scan_radio_stop() {
 pub fn finish_unjoined_scan_radio_stop() {
     let low_mac = low_mac();
     low_mac.current_channel.set(0);
-    low_mac.receive_state.set(0);
+    low_mac.receive_state.set(ReceiverState::Off);
     low_mac.pas.iter().for_each(|pas| pas.activity.set(1));
 }
 
@@ -958,7 +965,10 @@ fn build_tbtt(pointer: usize) {
 /// Uninterrupted hardware and shared-state setup inspired by vendor `0x0000014c`.
 ///
 /// Packet DMA and the MAC clock domain must already be initialized.
-pub fn initialize_startup_state(max_polls: u32) -> Result<(), MacStartupError> {
+pub fn initialize_startup_state(
+    engine: &crate::tx::TxEngine,
+    max_polls: u32,
+) -> Result<(), MacStartupError> {
     // 0x14e -> 0x7e50: stop packet DMA and wait for bit 23 to clear.
     use crate::platform::RxDmaControl::{ACTIVE, ENABLE};
     let dma = crate::platform::rx_dma();
@@ -974,7 +984,7 @@ pub fn initialize_startup_state(max_polls: u32) -> Result<(), MacStartupError> {
         }
     }
     let low_mac = low_mac();
-    low_mac.receive_gate.set(low_mac.receive_gate.get() | 1);
+    low_mac.receive_gate.set(true);
 
     // 0x152 -> 0x10024: collapse producer, consumer, scan, and release.
     dma.consumer.set(dma.producer.get());
@@ -1031,9 +1041,9 @@ pub fn initialize_startup_state(max_polls: u32) -> Result<(), MacStartupError> {
     // 0x26a -> 0x52c.
     platform::prepare_mac_receive_hardware();
 
-    low_mac.receive_state.set(0);
+    low_mac.receive_state.set(ReceiverState::Off);
 
-    crate::tx::pipes().reset_control();
+    engine.pipes().reset_control();
     Ok(())
 }
 

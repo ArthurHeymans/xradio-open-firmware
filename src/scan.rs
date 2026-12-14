@@ -124,7 +124,6 @@ pub struct Scan {
     probe_phase: ActiveProbePhase,
     probe_round: u8,
     probe_ssid_index: u8,
-    probe_last_status: u16,
     /// Probes left on the current channel: the request's probes times its
     /// SSIDs, as the vendor counts them, at most [`PROBES_PER_CHANNEL`].
     probe_publication_budget: u8,
@@ -166,7 +165,6 @@ impl Scan {
             probe_phase: ActiveProbePhase::Disabled,
             probe_round: 0,
             probe_ssid_index: 0,
-            probe_last_status: 0,
             probe_publication_budget: 4,
         }
     }
@@ -218,30 +216,14 @@ impl Scan {
         self.band = request.band;
         self.scan_type = request.scan_type;
         self.flags = request.flags;
-        // Active builds retain the host's requested dwell. The no-default-features
-        // image remains the conservative passive rollback.
-        let passive_fallback = false;
         self.num_probes = request.num_probes;
         self.probe_delay = request.probe_delay;
         self.num_channels = request.num_channels;
         for (index, slot) in self.channels.iter_mut().enumerate().take(num_channels) {
-            let mut channel: RetainedScanChannel = request
+            *slot = request
                 .channel(index)
                 .map(Into::into)
                 .map_err(|_| ScanError::InvalidRecord)?;
-            if passive_fallback {
-                if request.num_channels == 1 {
-                    // Two beacon intervals compensate for absent probe responses.
-                    channel.min_channel_time = channel.min_channel_time.max(220);
-                    channel.max_channel_time = channel.max_channel_time.max(250);
-                } else {
-                    // Keep multi-channel batches below the driver's scan-command
-                    // timeout until active probe TX is available.
-                    channel.min_channel_time = channel.min_channel_time.max(110);
-                    channel.max_channel_time = channel.max_channel_time.max(120);
-                }
-            }
-            *slot = channel;
         }
 
         self.num_ssids = request.num_ssids;
@@ -270,7 +252,6 @@ impl Scan {
             };
         self.probe_round = 0;
         self.probe_ssid_index = 0;
-        self.probe_last_status = 0;
         self.phase = ScanPhase::Channels;
         Ok(())
     }
@@ -286,8 +267,7 @@ impl Scan {
     ) -> Option<Stop> {
         match stop {
             Stop::Quiesce => {
-                if !crate::tx::probe_runtime_quiescent(engine) || radio.host_transfer_outstanding()
-                {
+                if !engine.quiescent() || radio.host_transfer_outstanding() {
                     return Some(stop);
                 }
                 crate::mac::begin_unjoined_scan_radio_stop();
@@ -299,11 +279,11 @@ impl Scan {
             Stop::DrainRx { deadline } => {
                 if !crate::phy::scan_stop_rx_hardware_drained() {
                     if (crate::platform::timer_now().wrapping_sub(deadline) as i32) >= 0 {
-                        crate::tx::fatal_scan_stop_timeout();
+                        crate::tx::fatal_scan_stop_timeout(engine);
                     }
                     return Some(stop);
                 }
-                crate::tx::stop_phy_operation_7();
+                crate::phy::stop_operation();
                 crate::phy::start_scan_stop_calibration_state();
                 Some(Stop::DrainFifo)
             }
@@ -342,8 +322,8 @@ impl Scan {
             #[cfg(target_arch = "arm")]
             ScanPhase::Returning { interface } => {
                 match self.transition.service(crate::platform::timer_now()) {
-                    Ok(None) => return None,
-                    Ok(Some(_)) => {}
+                    Ok(false) => return None,
+                    Ok(true) => {}
                     Err(_) => self.hardware_status = 1,
                 }
                 if !crate::join::return_from_scan(interface) {
@@ -370,7 +350,8 @@ impl Scan {
         if self.hardware_status == 0 && !self.transition.is_idle() {
             let now = crate::platform::timer_now();
             match self.transition.service(now) {
-                Ok(Some(_result)) => {
+                Ok(false) => return None,
+                Ok(true) => {
                     let channel = self.channels[usize::from(self.current_channel_index)];
                     // Vendor arms the dwell after the transition has enabled RX.
                     let armed = crate::platform::timer_now();
@@ -387,7 +368,6 @@ impl Scan {
                     self.probe_round = 0;
                     self.probe_ssid_index = 0;
                 }
-                Ok(None) => return None,
                 Err(_) => {
                     self.hardware_status = 1;
                     self.probe_phase = ActiveProbePhase::Failed;
@@ -403,8 +383,6 @@ impl Scan {
             {
                 if self.transition.start(_channel.number, 100_000).is_err() {
                     self.hardware_status = 1;
-                } else {
-                    self.transition.arm_settle(crate::platform::timer_now());
                 }
             }
             #[cfg(not(target_arch = "arm"))]
@@ -458,7 +436,6 @@ impl Scan {
             let channel = crate::vif::snapshot(interface).map_or(0, |state| state.channel);
             match self.transition.start(channel, 100_000) {
                 Ok(()) => {
-                    self.transition.arm_settle(crate::platform::timer_now());
                     self.phase = ScanPhase::Returning { interface };
                     return None;
                 }
@@ -584,7 +561,7 @@ impl Scan {
         Some(length)
     }
 
-    fn complete_probe_at(&mut self, opportunity: ProbeOpportunity, status: u16, now: u32) -> bool {
+    fn complete_probe_at(&mut self, opportunity: ProbeOpportunity, now: u32) -> bool {
         if self.probe_generation != opportunity.generation
             || self.probe_phase != ActiveProbePhase::InFlight
             || self.if_id != opportunity.if_id
@@ -593,7 +570,6 @@ impl Scan {
             return false;
         }
 
-        self.probe_last_status = status;
         self.probe_publication_budget = self.probe_publication_budget.saturating_sub(1);
         let ssid_count = self.num_ssids.max(1);
         self.probe_ssid_index = self.probe_ssid_index.wrapping_add(1);
@@ -615,13 +591,13 @@ impl Scan {
     }
 
     #[cfg(target_arch = "arm")]
-    pub fn complete_probe(&mut self, opportunity: ProbeOpportunity, status: u16) -> bool {
-        self.complete_probe_at(opportunity, status, crate::platform::timer_now())
+    pub fn complete_probe(&mut self, opportunity: ProbeOpportunity) -> bool {
+        self.complete_probe_at(opportunity, crate::platform::timer_now())
     }
 
     #[cfg(not(target_arch = "arm"))]
-    pub fn complete_probe(&mut self, opportunity: ProbeOpportunity, status: u16) -> bool {
-        self.complete_probe_at(opportunity, status, self.probe_deadline)
+    pub fn complete_probe(&mut self, opportunity: ProbeOpportunity) -> bool {
+        self.complete_probe_at(opportunity, self.probe_deadline)
     }
 
     /// The probe of `opportunity` could not go out yet: claim it again on a
@@ -679,7 +655,7 @@ impl Scan {
 
     pub fn channel_calibration(&self, index: usize) -> Option<Mode0ChannelCalibration> {
         let channel = self.channel(index)?;
-        crate::phy::calibration().mode0_channel_calibration(channel.number as u8)
+        crate::phy::with_calibration(|sdd| sdd.mode0_channel_calibration(channel.number as u8))
     }
 }
 
@@ -817,7 +793,7 @@ mod tests {
             });
         assert_eq!(first.generation, 7);
         assert_eq!(storage.probe_phase, ActiveProbePhase::InFlight);
-        assert!(storage.complete_probe_at(first, 0, 200));
+        assert!(storage.complete_probe_at(first, 200));
         assert_eq!(storage.probe_round, 1);
         assert_eq!(storage.probe_deadline, 200 + 2 * 0x400);
         assert_eq!(storage.probe_phase, ActiveProbePhase::WaitingForDelay);
@@ -831,7 +807,7 @@ mod tests {
                 channel: 0,
                 ssid_index: 0,
             });
-        assert!(storage.complete_probe_at(second, 0, 2300));
+        assert!(storage.complete_probe_at(second, 2300));
         assert_eq!(storage.probe_round, 2);
         assert_eq!(storage.probe_publication_budget, 0);
         assert_eq!(storage.probe_phase, ActiveProbePhase::Done);

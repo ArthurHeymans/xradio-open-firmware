@@ -1,7 +1,6 @@
 //! Frame completion: the completion ring, context return and the per-pipe
 //! publication and retry bookkeeping (`SingleProbeMacBackend`).
 
-use crate::global::Global;
 use core::cell::Cell;
 
 use super::*;
@@ -16,13 +15,14 @@ pub(crate) struct CompletionRing {
     entries: [Cell<Option<ContextId>>; COMPLETION_RING_CAPACITY],
 }
 
-pub(crate) static COMPLETION_RING: Global<CompletionRing> = Global::new(CompletionRing {
-    consumer: Cell::new(0),
-    producer: Cell::new(0),
-    entries: [const { Cell::new(None) }; COMPLETION_RING_CAPACITY],
-});
-
 impl CompletionRing {
+    pub(crate) const fn new() -> Self {
+        Self {
+            consumer: Cell::new(0),
+            producer: Cell::new(0),
+            entries: [const { Cell::new(None) }; COMPLETION_RING_CAPACITY],
+        }
+    }
     pub(crate) fn enqueue(&self, context: ContextId) {
         let producer = self.producer.get();
         self.entries[usize::from(producer)].set(Some(context));
@@ -172,13 +172,13 @@ impl SingleProbeMacBackend {
         true
     }
 
-    pub(crate) fn push_completion(&mut self, completion: HostClass0Completion) {
+    pub(crate) fn push_completion(&mut self, pipes: &Pipes, completion: HostClass0Completion) {
         if completion.context.host_index().is_none() {
             if self.internal.replace(completion).is_some() {
-                terminal_probe_backend_fault(completion.pipe)
+                terminal_probe_backend_fault(pipes, completion.pipe)
             }
         } else if let Err(completion) = self.completed.push(completion) {
-            terminal_probe_backend_fault(completion.pipe)
+            terminal_probe_backend_fault(pipes, completion.pipe)
         }
     }
 
@@ -193,13 +193,19 @@ impl SingleProbeMacBackend {
     }
 
     /// Redraw the backoff of the descriptor at `descriptor` for its frame.
-    pub(crate) fn program_random_backoff(&mut self, descriptor: u32, context: Option<ContextId>) {
-        let Some(context) = context.map(ContextId::get) else {
+    pub(crate) fn program_random_backoff(
+        &mut self,
+        contexts: &Contexts,
+        retry_random: &Cell<u32>,
+        descriptor: u32,
+        context: Option<ContextId>,
+    ) {
+        let Some(context) = context.map(|id| contexts.get(id)) else {
             return;
         };
         let mut mmio = Mmio;
         let mask = contention_window(context);
-        let random = (next_retry_random24() as u16) & mask;
+        let random = (next_retry_random24(retry_random) as u16) & mask;
         let current = mmio.read(descriptor + 4);
         mmio.write(
             descriptor + 4,
@@ -211,14 +217,15 @@ impl SingleProbeMacBackend {
     /// policy; internal frames use the bounded single-frame policy.
     pub(crate) fn decide_retry(
         &mut self,
+        mac: &MacTx,
         pipe: u8,
         slot: u8,
         id: ContextId,
     ) -> SingleTxRetryDecision {
         let Some(retry_index) = pipe_slot_state_index(pipe, slot) else {
-            terminal_probe_backend_fault(pipe)
+            terminal_probe_backend_fault(&mac.pipes, pipe)
         };
-        let context = id.get();
+        let context = mac.context(id);
         let rate = context.tx_rate.get();
         let (true, Some(rate_try)) = (id.is_host(), context.rate_try.get(usize::from(rate >> 3)))
         else {
@@ -235,32 +242,30 @@ impl SingleProbeMacBackend {
         };
         let try_count = context.try_count.get();
         let flags = context.flags.get();
+        let long_frame = flags.no_response
+            || context
+                .protection
+                .get()
+                .is_some_and(|timing| timing.kind == Protection::Rts);
         match resolve_head_retry_step(
             policy,
             rate,
             try_count,
-            (flags & 0x7ff) >> 9 != 0,
+            long_frame,
             context.interface.get(),
             context.access_category.get(),
         ) {
             crate::rate_policy::RetryStep::GiveUp => SingleTxRetryDecision::GiveUp,
             crate::rate_policy::RetryStep::Rearm { rate: next_rate } => {
-                let rate_changed = next_rate != rate && (flags & 0x20 == 0 || next_rate > 13);
-                let first_retry = flags & 0x10 == 0;
-                if first_retry || rate_changed {
+                let rate_changed = next_rate != rate && (!flags.aggregate || next_rate > 13);
+                if !flags.retried || rate_changed {
                     if rate_changed {
                         context.tx_rate.set(next_rate);
                     }
-                    context.flags.set(
-                        flags
-                            | 0x10
-                            | 0x0008_0000
-                            | if rate_changed && rate > 3 && next_rate < 4 {
-                                0x0004_0000
-                            } else {
-                                0
-                            },
-                    );
+                    let mut flags = flags;
+                    flags.retried = true;
+                    flags.rebuild_rate = true;
+                    context.flags.set(flags);
                 }
                 context.try_count.set(try_count.wrapping_add(1));
                 self.retry[retry_index].record_rearm();
@@ -271,12 +276,14 @@ impl SingleProbeMacBackend {
 
     /// Final context completion: run the class callback, return internal
     /// contexts to their pool and queue the completion for its owner.
-    pub(crate) fn complete_context(&mut self, context: ContextId, status: u16) {
-        let tx_rate = context.get().tx_rate.get();
-        if !dispatch_completed_context(context, status) {
-            terminal_probe_backend_fault(0);
+    pub(crate) fn complete_context(&mut self, mac: &MacTx, context: ContextId, status: u16) {
+        let pipes = &mac.pipes;
+        let ctx = mac.context(context);
+        let tx_rate = ctx.tx_rate.get();
+        if !dispatch_completed_context(mac, context, status) {
+            terminal_probe_backend_fault(pipes, 0);
         }
-        let aggregate_slot = context.get().aggregate_slot.replace(NO_AGGREGATE);
+        let aggregate_slot = ctx.aggregate_slot.replace(NO_AGGREGATE);
         let found = if aggregate_slot != NO_AGGREGATE {
             let index = usize::from(aggregate_slot);
             self.publications
@@ -299,33 +306,39 @@ impl SingleProbeMacBackend {
             // Aggregate members after the first share the first's slot and
             // publication.
             if aggregate_slot == NO_AGGREGATE {
-                terminal_probe_backend_fault(0)
+                terminal_probe_backend_fault(pipes, 0)
             }
             let (pipe, slot) = (aggregate_slot / 4, aggregate_slot % 4);
-            self.push_completion(HostClass0Completion {
-                context,
-                pipe,
-                slot,
-                status,
-                tx_rate,
-                ack_failures: context.get().try_count.get().min(u16::from(u8::MAX)) as u8,
-            });
+            self.push_completion(
+                pipes,
+                HostClass0Completion {
+                    context,
+                    pipe,
+                    slot,
+                    status,
+                    tx_rate,
+                    ack_failures: ctx.try_count.get().min(u16::from(u8::MAX)) as u8,
+                },
+            );
             return;
         };
         self.publications[index] = None;
         let ack_failures = if context.is_host() {
-            context.get().try_count.get().min(u16::from(u8::MAX)) as u8
+            ctx.try_count.get().min(u16::from(u8::MAX)) as u8
         } else {
             self.retry[index].attempts()
         };
-        self.push_completion(HostClass0Completion {
-            context,
-            pipe: publication.pipe,
-            slot: publication.slot,
-            status,
-            tx_rate,
-            ack_failures,
-        });
+        self.push_completion(
+            pipes,
+            HostClass0Completion {
+                context,
+                pipe: publication.pipe,
+                slot: publication.slot,
+                status,
+                tx_rate,
+                ack_failures,
+            },
+        );
     }
 }
 
@@ -337,22 +350,23 @@ impl SingleProbeMacBackend {
 /// non-empty.
 /// Service MAC events and queued completions for either runtime.
 #[cfg(target_arch = "arm")]
-fn service_mac_runtime(backend: &mut SingleProbeMacBackend, max_events: u32) {
+fn service_mac_runtime(mac: &MacTx, backend: &mut SingleProbeMacBackend, max_events: u32) {
     let readiness = read_u32(MAC_EVENT_READINESS as usize);
     if readiness as i32 >= 0 {
-        service_mac_event_fifo(backend, max_events);
+        service_mac_event_fifo(mac, backend, max_events);
     }
-    service_completion_drain(backend);
+    service_completion_drain(mac, backend);
 }
 
 /// Service the MAC for the firmware's own frame and hand back its
 /// completion. Host completions stay queued for the host runtime.
 #[cfg(target_arch = "arm")]
 pub(crate) fn service_single_probe_runtime(
+    mac: &MacTx,
     backend: &mut SingleProbeMacBackend,
     max_events: u32,
 ) -> Option<HostClass0Completion> {
-    service_mac_runtime(backend, max_events);
+    service_mac_runtime(mac, backend, max_events);
     backend.take_internal_completion()
 }
 
@@ -363,43 +377,43 @@ pub fn service_host_class0_runtime(
     engine: &mut TxEngine,
     max_events: u32,
 ) -> Option<HostClass0Completion> {
-    service_mac_runtime(&mut engine.probe.backend, max_events);
-    engine.probe.backend.take_completion()
+    service_mac_runtime(&engine.mac, &mut engine.backend, max_events);
+    engine.backend.take_completion()
 }
 
 /// Drain completions queued since the last MAC service (aggregate members
 /// resolved against a BlockAck), and hand back one.
 #[cfg(target_arch = "arm")]
 pub fn drain_host_class0_completions(engine: &mut TxEngine) -> Option<HostClass0Completion> {
-    service_completion_drain(&mut engine.probe.backend);
-    engine.probe.backend.take_completion()
+    service_completion_drain(&engine.mac, &mut engine.backend);
+    engine.backend.take_completion()
 }
 
 /// Drain another completion produced by the most recent class-0 MAC service.
 /// A single completion-ring pass may retire every slot in a batch.
 #[cfg(target_arch = "arm")]
 pub fn take_host_class0_completion(engine: &mut TxEngine) -> Option<HostClass0Completion> {
-    engine.probe.backend.take_completion()
+    engine.backend.take_completion()
 }
 
 /// `txp_fn_2441` (`0x91ec`) for a non-aggregate slot: stamp the frame with
 /// its final status and queue it for completion.
 #[cfg(target_arch = "arm")]
-pub(crate) fn complete_tx_pipe_slot(slot: LiveTxSlot, status: u16) {
-    if is_aggregate_slot(slot.pipe, slot.slot) {
-        return complete_aggregate_slot(slot, status);
+pub(crate) fn complete_tx_pipe_slot(mac: &MacTx, slot: LiveTxSlot, status: u16) {
+    if is_aggregate_slot(mac, slot.pipe, slot.slot) {
+        return complete_aggregate_slot(mac, slot, status);
     }
-    let pipes = pipes();
+    let pipes = &mac.pipes;
     let Some(id) = retire_command_slot(pipes, slot.pipe, slot.slot) else {
         return;
     };
-    let context = id.get();
-    let class_bits = ((context.flags.get() >> 18) & 0x0c) as u16;
+    let context = mac.context(id);
+    let class_bits = context.flags.get().completion_class_bits();
     context
         .auxiliary_state
         .set(context.auxiliary_state.get() | class_bits);
     context.terminal_status.set(status);
-    COMPLETION_RING.enqueue(id);
+    mac.completions.enqueue(id);
 }
 
 /// Completion drain (`tx_complete_tala_adapt`, `0xd254`). Every frame in the
@@ -407,16 +421,16 @@ pub(crate) fn complete_tx_pipe_slot(slot: LiveTxSlot, status: u16) {
 /// vendor TALA A-MPDU length adaptation that shares this routine is not
 /// ported: nothing aggregates.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_completion_drain(backend: &mut SingleProbeMacBackend) {
-    let contexts = contexts();
-    for id in COMPLETION_RING.drain() {
-        let context = id.get();
+pub(crate) fn service_completion_drain(mac: &MacTx, backend: &mut SingleProbeMacBackend) {
+    let contexts = &mac.contexts;
+    for id in mac.completions.drain() {
+        let context = contexts.get(id);
         context.completion_flags.set(context.auxiliary_state.get());
         contexts
             .active_pas
             .set(contexts.active_pas.get().wrapping_sub(1));
         backend.serviced = backend.serviced.wrapping_add(1);
-        backend.complete_context(id, context.terminal_status.get());
+        backend.complete_context(mac, id, context.terminal_status.get());
     }
 }
 
@@ -425,8 +439,12 @@ pub(crate) fn service_completion_drain(backend: &mut SingleProbeMacBackend) {
 /// returns it to the pool here. Returns false for a context that was already
 /// returned.
 #[cfg(target_arch = "arm")]
-pub(crate) fn dispatch_completed_context(id: ContextId, completion_status: u16) -> bool {
-    let context = id.get();
+pub(crate) fn dispatch_completed_context(
+    mac: &MacTx,
+    id: ContextId,
+    completion_status: u16,
+) -> bool {
+    let context = mac.context(id);
     if context.is_free() {
         return false;
     }
@@ -435,7 +453,7 @@ pub(crate) fn dispatch_completed_context(id: ContextId, completion_status: u16) 
     match context.class.get() {
         CLASS_HOST => return true,
         CLASS_INTERNAL => {}
-        _ => terminal_probe_backend_fault(0),
+        _ => terminal_probe_backend_fault(&mac.pipes, 0),
     }
 
     // Vendor low-rate recovery: successes at or below the VIF retry limit
@@ -458,6 +476,6 @@ pub(crate) fn dispatch_completed_context(id: ContextId, completion_status: u16) 
         }
     }
 
-    contexts().free(id);
+    mac.contexts.free(id);
     true
 }

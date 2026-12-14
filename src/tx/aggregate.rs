@@ -9,7 +9,6 @@
 //! missing ones go back to the head of the PAS ring for another aggregate,
 //! then out alone under the host's retry policy.
 
-use crate::global::Global;
 use core::cell::Cell;
 
 use super::ampdu::MAX_MEMBERS;
@@ -53,17 +52,21 @@ impl Record {
     }
 }
 
-struct Aggregates {
+pub(crate) struct Aggregates {
     records: [Record; packet_ram::SOFTWARE_RECORD_COUNT],
 }
 
-static AGGREGATES: Global<Aggregates> = Global::new(Aggregates {
-    records: [const { Record::new() }; packet_ram::SOFTWARE_RECORD_COUNT],
-});
+impl Aggregates {
+    pub(crate) const fn new() -> Self {
+        Self {
+            records: [const { Record::new() }; packet_ram::SOFTWARE_RECORD_COUNT],
+        }
+    }
+}
 
-fn record_for(pipe: u8, slot: u8) -> Option<&'static Record> {
+fn record_for(aggregates: &Aggregates, pipe: u8, slot: u8) -> Option<&Record> {
     let key = pipe * 4 + slot;
-    AGGREGATES
+    aggregates
         .records
         .iter()
         .find(|record| record.slot.get() == Some(key))
@@ -74,8 +77,8 @@ fn software_record(index: usize) -> u32 {
 }
 
 /// Whether the slot holds an aggregate.
-pub(crate) fn is_aggregate_slot(pipe: u8, slot: u8) -> bool {
-    record_for(pipe, slot).is_some()
+pub(crate) fn is_aggregate_slot(mac: &MacTx, pipe: u8, slot: u8) -> bool {
+    record_for(&mac.aggregates, pipe, slot).is_some()
 }
 
 /// Publish `members` (queued QoS data of one TID and rate, in FIFO order) as
@@ -88,25 +91,30 @@ pub fn publish_aggregate(
     selector: u8,
 ) -> Result<u8, ProbeBuildError> {
     let count = members.len();
-    let (record_index, record) = AGGREGATES
+    let (record_index, record) = engine
+        .mac
+        .aggregates
         .records
         .iter()
         .enumerate()
         .find(|(_, record)| record.slot.get().is_none() && record.members[0].get().is_none())
         .ok_or(ProbeBuildError::PipeSlotBusy)?;
+    let contexts = &engine.mac.contexts;
     if !(2..=MAX_MEMBERS).contains(&count)
         || pipe >= 4
-        || members.iter().any(|id| id.get().flags.get() & 0x600 != 0)
+        || members
+            .iter()
+            .any(|&id| blocks_aggregation(contexts.get(id)))
     {
         return Err(ProbeBuildError::UnsupportedPublicationShape);
     }
-    let pipe_record = pipes().pipe(pipe);
-    if pipe_record.hardware_ring(pipe).is_none() || pipe_record.state.get() != 0 {
+    let pipe_record = engine.mac.pipes.pipe(pipe);
+    if pipe_record.hardware_ring(pipe).is_none() || pipe_record.state.get() != PipeState::Idle {
         return Err(ProbeBuildError::PipeStateUnavailable);
     }
     let slot = pipe_record.producer.get() & 3;
     let first = members[0];
-    let context = first.get();
+    let context = contexts.get(first);
     let rate = context.tx_rate.get();
     // Snapshot identity before touching the PAS ring or publishing anything.
     let frame = context.frame.get() as usize;
@@ -117,12 +125,13 @@ pub fn publish_aggregate(
     if crate::vif::link_peer(context.interface.get(), context.host_link.get()) != Some(peer) {
         return Err(ProbeBuildError::UnsupportedPublicationShape);
     }
-    let (tid, _) = qos_sequence(first).ok_or(ProbeBuildError::UnsupportedPublicationShape)?;
+    let (tid, _) =
+        qos_sequence(contexts, first).ok_or(ProbeBuildError::UnsupportedPublicationShape)?;
     let mut sequences = [0; MAX_MEMBERS];
     for (sequence, &member) in sequences.iter_mut().zip(members) {
         let (member_tid, seq) =
-            qos_sequence(member).ok_or(ProbeBuildError::UnsupportedPublicationShape)?;
-        let member_frame = member.get().frame.get() as usize;
+            qos_sequence(contexts, member).ok_or(ProbeBuildError::UnsupportedPublicationShape)?;
+        let member_frame = contexts.get(member).frame.get() as usize;
         if member_tid != tid
             || (member != first && peer != core::array::from_fn(|i| read_u8(member_frame + 4 + i)))
         {
@@ -147,7 +156,7 @@ pub fn publish_aggregate(
         *entry = ampdu::Member {
             frame_state: host_descriptor_address(id)
                 .ok_or(ProbeBuildError::UnsupportedPublicationShape)?,
-            frame_length: id.get().frame_length.get(),
+            frame_length: contexts.get(id).frame_length.get(),
         };
     }
     let stream = ampdu::command_stream(&list[..count], selector, spacing)
@@ -158,17 +167,17 @@ pub fn publish_aggregate(
     let mut taken: [Option<(u8, u8)>; MAX_MEMBERS] = [None; MAX_MEMBERS];
     let mut failure = None;
     for (index, &id) in members.iter().enumerate() {
-        let Some(ring) = take_from_pas(id) else {
+        let Some(ring) = take_from_pas(&engine.mac, id) else {
             failure = Some(ProbeBuildError::UnsupportedPublicationShape);
             break;
         };
         taken[index] = Some(ring);
         // Vendor kind 1 does not prepend CTS-to-self. Keep aggregation
         // available in an ERP-protected BSS; singles reapply policy at reserve.
-        if !omit_aggregate_cts(id.get()) {
+        if !omit_aggregate_cts(contexts.get(id)) {
             crate::halt_always!();
         }
-        if let Err(error) = build_host_frame_descriptor(id) {
+        if let Err(error) = build_host_frame_descriptor(contexts, id) {
             failure = Some(error);
             break;
         }
@@ -176,7 +185,7 @@ pub fn publish_aggregate(
     if let Some(error) = failure {
         for (&member, ring) in members.iter().zip(taken).rev() {
             if let Some((position, head)) = ring {
-                restore_to_pas(member, position, head);
+                restore_to_pas(&engine.mac, member, position, head);
             }
         }
         return Err(error);
@@ -191,9 +200,11 @@ pub fn publish_aggregate(
     // Vendor `txq_try_append_to_aggregate` marks every member 0x20: the PHY
     // control word then selects aggregation (6 instead of 2), and a retry
     // keeps the member at an HT rate.
-    for member in members {
-        let context = member.get();
-        context.flags.set(context.flags.get() | 0x20);
+    for &member in members {
+        let context = contexts.get(member);
+        let mut flags = context.flags.get();
+        flags.aggregate = true;
+        context.flags.set(flags);
     }
 
     // Slot command: duration words (filled at publication), the shared PHY
@@ -234,13 +245,12 @@ pub fn publish_aggregate(
         phy_config,
         rate,
         stream.aggregate_length,
-        context.flags.get() & 8 != 0,
+        context.flags.get().two_stream,
     );
     context.frame_kind.set(0x0c);
     context.payload_base.set(payload);
     context.ack_duration.set(0xb4);
     context.total_airtime.set(u32::from(payload) + 0xb4 + 0x20);
-    context.flags.set(context.flags.get() | (1 << 26));
     pipe_record.slot(slot).reserve(first, 0x0c);
 
     record.reply.set(Some(reply));
@@ -254,8 +264,8 @@ pub fn publish_aggregate(
     ) {
         cell.set(member);
     }
-    for member in members {
-        member.get().aggregate_slot.set(pipe * 4 + slot);
+    for &member in members {
+        contexts.get(member).aggregate_slot.set(pipe * 4 + slot);
     }
 
     if let Err(error) = publish_host_class0_slot(engine, first, pipe, slot, BatchPosition::Only) {
@@ -277,19 +287,19 @@ pub const AGGREGATE_ATTEMPTS: u16 = 2;
 /// BlockAck arrived, a failure otherwise. Frees the slot; the members are
 /// resolved against a BlockAck the RX path already handed over, or wait for
 /// [`look_for_block_acks`] or the RX path to find theirs.
-pub(crate) fn complete_aggregate_slot(live: LiveTxSlot, status: u16) {
-    let Some(record) = record_for(live.pipe, live.slot) else {
+pub(crate) fn complete_aggregate_slot(mac: &MacTx, live: LiveTxSlot, status: u16) {
+    let Some(record) = record_for(&mac.aggregates, live.pipe, live.slot) else {
         crate::halt_always!();
     };
     record.slot.set(None);
-    let pipes = pipes();
+    let pipes = &mac.pipes;
     pipes.pipe(live.pipe).slot(live.slot).frame.set(None);
     pipes.active_tx.set(pipes.active_tx.get().wrapping_sub(1));
     let Some(mut reply) = record.reply.get() else {
         crate::halt_always!();
     };
     match reply.complete(status == 0, crate::platform::timer_now()) {
-        ack::Completion::Resolved(bits) => resolve(record, bits),
+        ack::Completion::Resolved(bits) => resolve(mac, record, bits),
         ack::Completion::Waiting => record.reply.set(Some(reply)),
     }
 }
@@ -300,46 +310,49 @@ pub trait BlockAckLookahead {
 }
 
 /// Route a bounded number of FIFO BlockAcks to waiting or active owners.
-pub fn look_for_block_acks(fifo: &mut impl BlockAckLookahead) {
-    for _ in 0..AGGREGATES.records.len() {
+pub fn look_for_block_acks(engine: &TxEngine, fifo: &mut impl BlockAckLookahead) {
+    for _ in 0..engine.mac.aggregates.records.len() {
         let Some(block_ack) = fifo.next_block_ack() else {
             break;
         };
-        on_block_ack(block_ack);
+        on_block_ack(engine, block_ack);
     }
 }
 
 /// One cumulative bitmap may answer multiple aggregates of the same stream.
-pub fn on_block_ack(block_ack: ampdu::BlockAck) {
+pub fn on_block_ack(engine: &TxEngine, block_ack: ampdu::BlockAck) {
+    let mac = &engine.mac;
     ack::route(
         block_ack,
-        AGGREGATES.records.iter().map(|record| &record.reply),
+        mac.aggregates.records.iter().map(|record| &record.reply),
         |index, bits| {
-            resolve(&AGGREGATES.records[index], bits);
+            resolve(mac, &mac.aggregates.records[index], bits);
         },
     );
 }
 
 /// Once per main-loop pass: look again for BlockAcks still missing, and give
 /// up on those that do not come.
-pub fn tick(fifo: &mut impl BlockAckLookahead) {
-    look_for_block_acks(fifo);
-    for record in &AGGREGATES.records {
+pub fn tick(engine: &TxEngine, fifo: &mut impl BlockAckLookahead) {
+    look_for_block_acks(engine, fifo);
+    for record in &engine.mac.aggregates.records {
         if record
             .reply
             .get()
             .and_then(|reply| reply.wake_in(crate::platform::timer_now()))
             == Some(0)
         {
-            resolve(record, 0);
+            resolve(&engine.mac, record, 0);
         }
     }
 }
 
 /// Microseconds until [`tick`] gives up on a missing BlockAck. One that
 /// arrives wakes the loop as any received frame does.
-pub fn wake_in(now: u32) -> Option<u32> {
-    AGGREGATES
+pub fn wake_in(engine: &TxEngine, now: u32) -> Option<u32> {
+    engine
+        .mac
+        .aggregates
         .records
         .iter()
         .filter_map(|record| record.reply.get()?.wake_in(now))
@@ -348,7 +361,7 @@ pub fn wake_in(now: u32) -> Option<u32> {
 
 /// Settle every member: delivered ones complete, missing ones go back to the
 /// head of the PAS ring, oldest first.
-fn resolve(record: &Record, delivered: u16) {
+fn resolve(mac: &MacTx, record: &Record, delivered: u16) {
     record.reply.set(None);
     let members: [Option<ContextId>; MAX_MEMBERS] =
         core::array::from_fn(|index| record.members[index].take());
@@ -366,7 +379,7 @@ fn resolve(record: &Record, delivered: u16) {
         if let (Some(id), Some(status)) = (member, status)
             && *status == REQUEUED
         {
-            let context = id.get();
+            let context = mac.context(*id);
             let rate = context.tx_rate.get();
             if let Some(rate_try) = context.rate_try.get(usize::from(rate >> 3)) {
                 let shift = u32::from((rate & 7) * 4);
@@ -375,7 +388,7 @@ fn resolve(record: &Record, delivered: u16) {
                     rate_try.set((rate_try.get() & !(0x0f << shift)) | ((attempts + 1) << shift));
                 }
             }
-            if !requeue_at_pas_head(*id) {
+            if !requeue_at_pas_head(mac, *id) {
                 *status = 0x0b;
             }
         }
@@ -385,12 +398,12 @@ fn resolve(record: &Record, delivered: u16) {
         .zip(statuses)
         .filter_map(|(id, status)| Some((id?, status?)))
     {
-        let context = id.get();
-        let class_bits = ((context.flags.get() >> 18) & 0x0c) as u16;
+        let context = mac.context(id);
+        let class_bits = context.flags.get().completion_class_bits();
         context
             .auxiliary_state
             .set(context.auxiliary_state.get() | class_bits);
         context.terminal_status.set(status);
-        COMPLETION_RING.enqueue(id);
+        mac.completions.enqueue(id);
     }
 }

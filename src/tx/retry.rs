@@ -64,11 +64,11 @@ impl BoundedSingleTxRetry {
 /// category. Out-of-range selections are rejected without a write; this site
 /// is past the destructive MAC event read and must never halt or spin.
 #[cfg(target_arch = "arm")]
-pub(crate) fn grow_head_backoff_for_retry_event(id: ContextId) {
+pub(crate) fn grow_head_backoff_for_retry_event(contexts: &Contexts, id: ContextId) {
     if !id.is_host() {
         return;
     }
-    let context = id.get();
+    let context = contexts.get(id);
     let _ = crate::backoff::grow(
         crate::backoff::banks(),
         context.interface.get(),
@@ -95,11 +95,11 @@ pub(crate) fn resolve_head_retry_step(
 /// TX-success marker reset gate (`0x9d06..0x9d2c`): active pipe, slot retry
 /// rate `0xff` and PAS bit 15 clear.
 pub(crate) const fn success_marker_resets_backoff(
-    pipe_state: u8,
+    pipe_state: PipeState,
     retry_rate: u8,
-    control_bits: u32,
+    flags: TxFlags,
 ) -> bool {
-    pipe_state == 1 && retry_rate == 0xff && control_bits & (1 << 15) == 0
+    matches!(pipe_state, PipeState::Armed) && retry_rate == 0xff && !flags.suppress_success_backoff
 }
 
 /// Re-arm one non-aggregate frame after a retry event (`0x97de..0x9a2e`):
@@ -109,29 +109,31 @@ pub(crate) const fn success_marker_resets_backoff(
 /// # Safety
 /// The slot must be the live, retry-owned current slot of `live.pipe`.
 #[cfg(target_arch = "arm")]
-pub(crate) fn rearm_single_frame(live: LiveTxSlot, pending_mask: u32) {
+pub(crate) fn rearm_single_frame(mac: &MacTx, live: LiveTxSlot, pending_mask: u32) {
     let mmio = &mut Mmio;
     let pipe_index = live.pipe;
-    let pipe = pipes().pipe(pipe_index);
+    let pipe = mac.pipes.pipe(pipe_index);
     let Some(ring) = pipe.hardware_ring(pipe_index) else {
-        terminal_probe_backend_fault(pipe_index);
+        terminal_probe_backend_fault(&mac.pipes, pipe_index);
     };
-    let context = live.context.get();
+    let context = mac.context(live.context);
 
     let flags = context.flags.get();
-    if flags & 0x0008_0000 != 0 {
-        if is_aggregate_slot(live.pipe, live.slot) {
+    if flags.rebuild_rate {
+        if is_aggregate_slot(mac, live.pipe, live.slot) {
             // An aggregate is retried whole at its rate; rebuilding would
             // replace it with its first member.
-            context.flags.set(flags & !0x000c_0000);
+            let mut flags = flags;
+            flags.rebuild_rate = false;
+            context.flags.set(flags);
         } else {
-            rebuild_rate_descriptor(live);
+            rebuild_rate_descriptor(mac, live);
         }
     }
 
     let descriptor = TxDescriptorAddress::new(live.command());
     let status = pipe.slot(live.slot).expected_status.get();
-    build_single_frame_duration(mmio, descriptor.raw(), context, true);
+    build_single_frame_duration(mmio, &mac.retry_random, descriptor.raw(), context, true);
     let descriptor_flags = mmio.read(descriptor.flags()) | u32::from(status).wrapping_add(0x80);
     mmio.write(descriptor.flags(), descriptor_flags);
     crate::cpu::drain_write_buffer();
@@ -145,8 +147,8 @@ pub(crate) fn rearm_single_frame(live: LiveTxSlot, pending_mask: u32) {
         // takes the simple fallback: clear only the current command-mask bit
         // and acknowledge, without forcing producer to follow the hardware
         // cursor.
-        if flags & (1 << 15) != 0 {
-            terminal_probe_backend_fault(pipe_index);
+        if flags.suppress_success_backoff {
+            terminal_probe_backend_fault(&mac.pipes, pipe_index);
         }
     } else if context.frame_kind.get() != 0xff {
         // The vendor repeats descriptor-flag publication for a frame expecting
@@ -168,31 +170,35 @@ pub(crate) fn rearm_single_frame(live: LiveTxSlot, pending_mask: u32) {
 
 /// Rebuild the descriptor of a host frame whose retry changed its rate.
 #[cfg(target_arch = "arm")]
-pub(crate) fn rebuild_rate_descriptor(live: LiveTxSlot) {
-    let context = live.context.get();
+pub(crate) fn rebuild_rate_descriptor(mac: &MacTx, live: LiveTxSlot) {
+    let context = mac.context(live.context);
     if !live.context.is_host()
         || prepare_single_frame_pas_timing(context).is_err()
         || emit_descriptor(context, live.command() + 0x0c).is_err()
     {
-        terminal_probe_backend_fault(live.pipe);
+        terminal_probe_backend_fault(&mac.pipes, live.pipe);
     }
-    context.flags.set(context.flags.get() & !0x000c_0000);
+    let mut flags = context.flags.get();
+    flags.rebuild_rate = false;
+    context.flags.set(flags);
 }
 
 /// Rebuild the failed exchange's commands without publishing new FIFO entries.
 /// Prefix failures do not mark the data as retransmitted or consume its rate tries.
 #[cfg(target_arch = "arm")]
-fn rearm_protected_pair(live: LiveTxSlot, pending_mask: u32) -> bool {
-    let pipes = pipes();
+fn rearm_protected_pair(mac: &MacTx, live: LiveTxSlot, pending_mask: u32) -> bool {
+    let pipes = &mac.pipes;
     let pipe = pipes.pipe(live.pipe);
     let data_slot = pipe.last.get();
     let prefix_slot = data_slot.wrapping_sub(1) & 3;
-    let context = live.context.get();
+    let context = mac.context(live.context);
     if pipe.slot(data_slot).frame.get() != Some(live.context) {
-        terminal_probe_backend_fault(live.pipe);
+        terminal_probe_backend_fault(pipes, live.pipe);
     }
     if live.slot == data_slot {
-        context.flags.set(context.flags.get() | 0x10);
+        let mut flags = context.flags.get();
+        flags.retried = true;
+        context.flags.set(flags);
     }
     if prepare_single_frame_pas_timing(context).is_err() {
         return false;
@@ -202,7 +208,9 @@ fn rearm_protected_pair(live: LiveTxSlot, pending_mask: u32) -> bool {
         .get()
         .is_some_and(|timing| timing.kind == Protection::Rts || context.tx_rate.get() > 3);
     if !replay_prefix {
-        context.flags.set(context.flags.get() & !(1 << 15));
+        let mut flags = context.flags.get();
+        flags.suppress_success_backoff = false;
+        context.flags.set(flags);
     }
     if live.slot == data_slot && emit_descriptor(context, live.command() + 0x0c).is_err() {
         return false;
@@ -215,10 +223,12 @@ fn rearm_protected_pair(live: LiveTxSlot, pending_mask: u32) -> bool {
     {
         return false;
     }
-    context.flags.set(context.flags.get() & !0x000c_0000);
+    let mut flags = context.flags.get();
+    flags.rebuild_rate = false;
+    context.flags.set(flags);
     execute_protected_retry(
         &mut Mmio,
-        pipes,
+        mac,
         live.pipe,
         live.context,
         pending_mask,
@@ -228,16 +238,16 @@ fn rearm_protected_pair(live: LiveTxSlot, pending_mask: u32) -> bool {
 }
 
 #[cfg(target_arch = "arm")]
-fn give_up_protected_pair(live: LiveTxSlot, pending_mask: u32) {
-    let pipes = pipes();
+fn give_up_protected_pair(mac: &MacTx, live: LiveTxSlot, pending_mask: u32) {
+    let pipes = &mac.pipes;
     let pipe = pipes.pipe(live.pipe);
     let Some(ring) = pipe.hardware_ring(live.pipe) else {
-        terminal_probe_backend_fault(live.pipe)
+        terminal_probe_backend_fault(pipes, live.pipe)
     };
     Mmio.write(PIPE_IRQ_TRIGGER, (1_u32 << live.pipe) << 25);
     for slot in unfinished_slots(pipe.current.get(), pipe.last.get()) {
         if let Some(live) = LiveTxSlot::new(pipes, live.pipe, slot) {
-            complete_tx_pipe_slot(live, 0x0b);
+            complete_tx_pipe_slot(mac, live, 0x0b);
         }
         Mmio.write(ring.completion_word(), 1);
     }
@@ -245,7 +255,7 @@ fn give_up_protected_pair(live: LiveTxSlot, pending_mask: u32) {
     pipe.apply_cursor(OrdinaryTxPipeCursorPlan::Recycle {
         next_head: (pipe.last.get() + 1) & 3,
     });
-    pipes.busy.set(false);
+    pipes.end_retry(live.pipe, live.slot);
     Mmio.write(
         PIPE_IRQ_PENDING,
         0_u32.wrapping_sub(pending_mask.wrapping_add(0x10)),
@@ -259,27 +269,27 @@ fn give_up_protected_pair(live: LiveTxSlot, pending_mask: u32) {
 /// # Safety
 /// Pipe, slot, command, and frame-node ownership must match the saved word.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_tx_retry(backend: &mut SingleProbeMacBackend, owned_mask: u32) {
+pub(crate) fn service_tx_retry(mac: &MacTx, backend: &mut SingleProbeMacBackend, owned_mask: u32) {
     let mmio = &mut Mmio;
-    let pipes = pipes();
+    let pipes = &mac.pipes;
     let pipe_index = pipes.latched.get() & 3;
     let pipe = pipes.pipe(pipe_index);
     pipes.publish_current(pipe_index);
     let current = pipe.current.get();
     let slot = pipe.slot(current);
 
-    if slot.state.get() != 3 {
+    if slot.state.get() != SlotState::Transmitted {
         return;
     }
     let Some(ring) = pipe.hardware_ring(pipe_index) else {
-        terminal_probe_backend_fault(pipe_index);
+        terminal_probe_backend_fault(pipes, pipe_index);
     };
     // Vendor ownership transition: started -> retry-owned, then globally busy.
-    slot.state.set(4);
-    pipes.busy.set(true);
+    slot.state.set(SlotState::RetryOwned);
+    pipes.begin_retry(pipe_index, current);
 
-    if pipe.state.get() != 1 {
-        pipes.busy.set(false);
+    if pipe.state.get() != PipeState::Armed {
+        pipes.end_retry(pipe_index, current);
         mmio.write(ring.inactive_sentinel(), PIPE_RETRY_INACTIVE_SENTINEL);
         mmio.write(
             PIPE_IRQ_PENDING,
@@ -289,7 +299,7 @@ pub(crate) fn service_tx_retry(backend: &mut SingleProbeMacBackend, owned_mask: 
     }
 
     if slot.expected_status.get() == 6 && slot.prefix.get() != Some(Protection::Rts) {
-        terminal_probe_backend_fault(pipe_index);
+        terminal_probe_backend_fault(pipes, pipe_index);
     }
     if (pipe.watchdog.get() as i8) < 1 {
         pipe.watchdog.set(1);
@@ -298,11 +308,12 @@ pub(crate) fn service_tx_retry(backend: &mut SingleProbeMacBackend, owned_mask: 
     // Vendor `0x967e`: exactly one contention-window growth per physical
     // retry event, on the head interface/AC, before the retry decision.
     let Some(live) = LiveTxSlot::new(pipes, pipe_index, current) else {
-        terminal_probe_backend_fault(pipe_index);
+        terminal_probe_backend_fault(pipes, pipe_index);
     };
-    grow_head_backoff_for_retry_event(live.context);
+    grow_head_backoff_for_retry_event(&mac.contexts, live.context);
 
-    let protected = live.context.get().protection.get().is_some();
+    let live_context = mac.context(live.context);
+    let protected = live_context.protection.get().is_some();
     if slot.prefix.get() == Some(Protection::Rts) {
         crate::counters::bump(crate::counters::Counter::RtsFailures);
     }
@@ -310,18 +321,18 @@ pub(crate) fn service_tx_retry(backend: &mut SingleProbeMacBackend, owned_mask: 
         let index = pipe_slot_state_index(pipe_index, current).unwrap();
         let limit = backend
             .rate_policies
-            .get(live.context.get().retry_policy.get())
+            .get(live_context.retry_policy.get())
             .map_or(SINGLE_TX_MAX_RETRIES, |policy| policy.long_retries());
         let decision = backend.retry[index].decide_with_limit(limit);
         if decision == SingleTxRetryDecision::GiveUp {
             let _ = crate::backoff::reset(
                 crate::backoff::banks(),
-                live.context.get().interface.get(),
-                live.context.get().access_category.get(),
+                live_context.interface.get(),
+                live_context.access_category.get(),
             );
         }
         decision
-    } else if is_aggregate_slot(pipe_index, current) {
+    } else if is_aggregate_slot(mac, pipe_index, current) {
         // An aggregate slot cannot be rebuilt at a stepped-down rate in place,
         // and mutating only member 0's tx_rate/try_count desyncs it from the
         // rest of the A-MPDU. Complete the slot as failed so `aggregate::resolve`
@@ -329,23 +340,23 @@ pub(crate) fn service_tx_retry(backend: &mut SingleProbeMacBackend, owned_mask: 
         // then single-frame rate-policy fallback.
         SingleTxRetryDecision::GiveUp
     } else {
-        backend.decide_retry(pipe_index, current, live.context)
+        backend.decide_retry(mac, pipe_index, current, live.context)
     };
     if protected {
-        if decision == SingleTxRetryDecision::Rearm && rearm_protected_pair(live, owned_mask) {
+        if decision == SingleTxRetryDecision::Rearm && rearm_protected_pair(mac, live, owned_mask) {
             return;
         }
-        give_up_protected_pair(live, owned_mask);
+        give_up_protected_pair(mac, live, owned_mask);
         return;
     }
     match decision {
-        SingleTxRetryDecision::Rearm => rearm_single_frame(live, owned_mask),
+        SingleTxRetryDecision::Rearm => rearm_single_frame(mac, live, owned_mask),
         SingleTxRetryDecision::GiveUp => {
             // The trigger precedes completion and the command completion word
             // follows `txp_fn_2441`.
             mmio.write(PIPE_IRQ_TRIGGER, (1_u32 << pipe_index) << 25);
             let last = pipe.last.get();
-            complete_tx_pipe_slot(live, 0x0b);
+            complete_tx_pipe_slot(mac, live, 0x0b);
             mmio.write(ring.completion_word(), 1);
 
             let next = current.wrapping_add(1) & 3;
@@ -354,7 +365,7 @@ pub(crate) fn service_tx_retry(backend: &mut SingleProbeMacBackend, owned_mask: 
             if current == last {
                 pipe.disarm();
             }
-            pipes.busy.set(false);
+            pipes.end_retry(pipe_index, current);
             mmio.write(
                 PIPE_IRQ_PENDING,
                 0_u32.wrapping_sub(owned_mask.wrapping_add(0x10)),

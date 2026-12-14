@@ -6,18 +6,40 @@
 //! for them: which slot the scheduler fills next, which one the MAC is on, and
 //! which frame owns each slot.
 
-use crate::global::Global;
 use core::cell::Cell;
 
 use super::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SlotState {
+    Reserved,
+    Published,
+    Started,
+    Transmitted,
+    RetryOwned,
+    StatusSeen,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PipeState {
+    Idle,
+    Armed,
+}
+
+impl PipeState {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Armed => 1,
+        }
+    }
+}
 
 /// One command slot of a pipe.
 pub(crate) struct Slot {
     /// Response class the MAC reports for the frame (`0xff`: no response).
     pub(crate) expected_status: Cell<u8>,
-    /// 0 reserved, 1 published, 2 started, 3 transmitted, 4 retry-owned,
-    /// 5 status seen.
-    pub(crate) state: Cell<u8>,
+    pub(crate) state: Cell<SlotState>,
     /// Airtime word pushed into the ring's duration FIFO at publication.
     pub(crate) duration: Cell<u32>,
     /// Context that owns the slot.
@@ -32,7 +54,7 @@ impl Slot {
     pub(crate) const fn new() -> Self {
         Self {
             expected_status: Cell::new(0),
-            state: Cell::new(0),
+            state: Cell::new(SlotState::Reserved),
             duration: Cell::new(0),
             frame: Cell::new(None),
             prefix: Cell::new(None),
@@ -50,7 +72,7 @@ impl Slot {
             prefix: self.prefix.get(),
         };
         self.expected_status.set(frame_kind);
-        self.state.set(0);
+        self.state.set(SlotState::Reserved);
         self.frame.set(Some(context));
         self.prefix.set(None);
         image
@@ -69,7 +91,7 @@ impl Slot {
 #[derive(Clone, Copy)]
 pub(crate) struct SlotImage {
     expected_status: u8,
-    state: u8,
+    state: SlotState,
     frame: Option<ContextId>,
     prefix: Option<Protection>,
 }
@@ -90,10 +112,7 @@ pub(crate) struct Pipe {
     pub(crate) last: Cell<u8>,
     /// Slot the MAC is working on.
     pub(crate) current: Cell<u8>,
-    /// 0 idle, 1 armed.
-    pub(crate) state: Cell<u8>,
-    /// Bit 0: programmed by the scheduler (supervised by the watchdog).
-    pub(crate) control: Cell<u8>,
+    pub(crate) state: Cell<PipeState>,
     /// Signed countdown of watchdog ticks before recovery.
     pub(crate) watchdog: Cell<u8>,
     /// Hardware ring registers, 0 before `reset`.
@@ -110,8 +129,7 @@ impl Pipe {
             producer: Cell::new(0),
             last: Cell::new(0),
             current: Cell::new(0),
-            state: Cell::new(0),
-            control: Cell::new(0),
+            state: Cell::new(PipeState::Idle),
             watchdog: Cell::new(0),
             ring: Cell::new(0),
             progress_at: Cell::new(0),
@@ -154,8 +172,7 @@ impl Pipe {
     }
 
     pub(crate) fn disarm(&self) {
-        self.state.set(0);
-        self.control.set(0);
+        self.state.set(PipeState::Idle);
         self.watchdog.set(PIPE_WATCHDOG_RELOAD);
     }
 }
@@ -167,10 +184,10 @@ pub(crate) struct Pipes {
     /// Pipe and slot last published as current, for the fatal postmortem.
     pub(crate) current_pipe: Cell<u8>,
     pub(crate) current_slot: Cell<u8>,
-    /// Set while a retry owns a slot; ordinary status is suppressed then.
-    pub(crate) busy: Cell<bool>,
     /// Frames on hardware across all pipes.
     pub(crate) active_tx: Cell<u8>,
+    /// Slot currently owned by a retry, from rearm through completion/give-up.
+    retry_owner: Cell<Option<(u8, u8)>>,
 }
 
 impl Pipes {
@@ -180,8 +197,8 @@ impl Pipes {
             latched: Cell::new(0),
             current_pipe: Cell::new(0),
             current_slot: Cell::new(0),
-            busy: Cell::new(false),
             active_tx: Cell::new(0),
+            retry_owner: Cell::new(None),
         }
     }
 
@@ -201,23 +218,40 @@ impl Pipes {
         record.producer.set(hardware_slot);
         record.last.set(hardware_slot);
         record.current.set(hardware_slot);
-        record.state.set(0);
+        record.state.set(PipeState::Idle);
         record.ring.set(ring);
+        if self
+            .retry_owner
+            .get()
+            .is_some_and(|(owner_pipe, _)| owner_pipe == pipe & 3)
+        {
+            self.retry_owner.set(None);
+        }
     }
 
     /// Startup: clear the scheduler and watchdog state of every pipe.
     pub(crate) fn reset_control(&self) {
         for pipe in &self.pipes {
-            pipe.control.set(0);
+            pipe.state.set(PipeState::Idle);
             pipe.watchdog.set(PIPE_WATCHDOG_RELOAD);
         }
+        self.retry_owner.set(None);
     }
-}
 
-static PIPES: Global<Pipes> = Global::new(Pipes::new());
+    /// A retry owns a slot until it completes or gives up.
+    pub(crate) fn begin_retry(&self, pipe: u8, slot: u8) {
+        self.retry_owner.set(Some((pipe & 3, slot & 3)));
+    }
 
-pub(crate) fn pipes() -> &'static Pipes {
-    &PIPES
+    pub(crate) fn end_retry(&self, pipe: u8, slot: u8) {
+        if self.retry_owner.get() == Some((pipe & 3, slot & 3)) {
+            self.retry_owner.set(None);
+        }
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.retry_owner.get().is_some()
+    }
 }
 
 /// The access category each hardware queue (pipe) serves, and back.
@@ -497,7 +531,7 @@ pub(crate) fn execute_mac_pipe_service<M: Hw>(
 pub struct OrdinaryTxPipeStatusInput {
     pub pipe_active: bool,
     pub expected_status: u8,
-    pub slot_state: u8,
+    pub slot_state: SlotState,
     pub global_busy: bool,
     pub pipe_current: u8,
     pub pipe_last: u8,
@@ -527,7 +561,10 @@ pub fn plan_ordinary_tx_pipe_status(
     input: OrdinaryTxPipeStatusInput,
     status: u8,
 ) -> OrdinaryTxPipeStatusPlan {
-    if !input.pipe_active || input.expected_status != status || input.slot_state != 3 {
+    if !input.pipe_active
+        || input.expected_status != status
+        || input.slot_state != SlotState::Transmitted
+    {
         return OrdinaryTxPipeStatusPlan::Ineligible;
     }
     if input.global_busy {
@@ -564,7 +601,7 @@ pub fn unfinished_slots(current: u8, last: u8) -> impl Iterator<Item = u8> {
 pub(crate) fn stop_pipe_ring<M: Hw>(mmio: &mut M, pipes: &Pipes, pipe: u8) -> Option<u8> {
     let record = pipes.pipe(pipe);
     let ring = record.hardware_ring(pipe)?;
-    let next = if record.state.get() == 1 {
+    let next = if record.state.get() == PipeState::Armed {
         record.last.get().wrapping_add(1)
     } else {
         record.producer.get()
@@ -590,23 +627,23 @@ pub(crate) fn stop_pipe_ring<M: Hw>(mmio: &mut M, pipes: &Pipes, pipe: u8) -> Op
 /// # Safety
 /// The caller must exclusively own the pipe records and completion state.
 #[cfg(target_arch = "arm")]
-fn retire_stuck_batch(pipe: u8, next_head: u8) {
+fn retire_stuck_batch(mac: &MacTx, pipe: u8, next_head: u8) {
     if pipe >= 4 {
         crate::halt_always!();
     }
-    let pipes = pipes();
+    let pipes = &mac.pipes;
     let record = pipes.pipe(pipe);
     for slot in unfinished_slots(record.current.get(), record.last.get()) {
         // A retry owned the slot and holds every pipe's ordinary status
-        // back (`busy`) until a TX success it may never see now.
-        if record.slot(slot).state.get() == 4 {
-            pipes.busy.set(false);
+        // back until a TX success it may never see now.
+        if record.slot(slot).state.get() == SlotState::RetryOwned {
+            pipes.end_retry(pipe, slot);
         }
         if record.slot(slot).frame.get().is_some() {
             let Some(live) = LiveTxSlot::new(pipes, pipe, slot) else {
                 crate::halt_always!();
             };
-            complete_tx_pipe_slot(live, 0x0b);
+            complete_tx_pipe_slot(mac, live, 0x0b);
         }
     }
     record.current.set(record.last.get());
@@ -631,22 +668,22 @@ pub const PROGRESS_WAIT_US: u32 = 100_000;
 /// response, or which the MAC has not moved on for [`PROGRESS_WAIT_US`].
 /// Returns the number of pipes recovered.
 #[cfg(target_arch = "arm")]
-pub fn service_response_timeouts(now: u32) -> u32 {
-    let pipes = pipes();
+pub fn service_response_timeouts(engine: &TxEngine, now: u32) -> u32 {
+    let pipes = &engine.mac.pipes;
     let mut recovered = 0;
     for index in 0..4_u8 {
         let pipe = pipes.pipe(index);
         let slot = pipe.current_slot();
-        if pipe.state.get() != 1 || pipe.control.get() & 1 == 0 || slot.frame.get().is_none() {
+        if pipe.state.get() != PipeState::Armed || slot.frame.get().is_none() {
             continue;
         }
-        let unanswered = slot.state.get() == 3
+        let unanswered = slot.state.get() == SlotState::Transmitted
             && now.wrapping_sub(slot.transmitted_at.get()) >= RESPONSE_WAIT_US;
         let stalled = now.wrapping_sub(pipe.progress_at.get()) >= PROGRESS_WAIT_US;
         if !unanswered && !stalled {
             continue;
         }
-        recover_pipe(pipes, index);
+        recover_pipe(&engine.mac, pipes, index);
         recovered += 1;
     }
     recovered
@@ -655,28 +692,13 @@ pub fn service_response_timeouts(now: u32) -> u32 {
 /// Stop a pipe's ring, fail the rest of its batch to the host and leave it
 /// ready for the next batch.
 #[cfg(target_arch = "arm")]
-fn recover_pipe(pipes: &Pipes, index: u8) {
+fn recover_pipe(mac: &MacTx, pipes: &Pipes, index: u8) {
     let Some(next_head) = stop_pipe_ring(&mut Mmio, pipes, index) else {
         crate::halt_always!();
     };
-    retire_stuck_batch(index, next_head);
-    // Vendor `txp_fn_4155` clears the programmed/abort bits and reloads the
-    // counter after a recovery pass.
-    let pipe = pipes.pipe(index);
-    pipe.control.set(pipe.control.get() & 0xf6);
-    pipe.watchdog.set(PIPE_WATCHDOG_RELOAD);
-}
-
-/// Number of cooperative main-loop passes between expensive hardware-timer
-/// samples. The timer still determines elapsed time; this only gates MMIO.
-pub const WATCHDOG_TIMER_SAMPLE_DIVIDER: u8 = 16;
-
-pub const fn advance_watchdog_timer_divider(countdown: u8) -> (u8, bool) {
-    if countdown == 0 {
-        (WATCHDOG_TIMER_SAMPLE_DIVIDER - 1, true)
-    } else {
-        (countdown - 1, false)
-    }
+    retire_stuck_batch(mac, index, next_head);
+    // Vendor `txp_fn_4155` reloads the counter after a recovery pass.
+    pipes.pipe(index).watchdog.set(PIPE_WATCHDOG_RELOAD);
 }
 
 /// One pipe's watchdog decision, from vendor `FUN_00003bac` (the 200 ms timer
@@ -704,8 +726,8 @@ pub enum PipeWatchdogAction {
 /// pipe whose completion never arrives would stay armed forever: retirement
 /// only runs from a delivered status, and the MAC stops delivering statuses
 /// for a wedged pipe.
-pub const fn plan_pipe_watchdog(programmed: bool, armed: bool, counter: i8) -> PipeWatchdogAction {
-    if !programmed || !armed {
+pub const fn plan_pipe_watchdog(armed: bool, counter: i8) -> PipeWatchdogAction {
+    if !armed {
         return PipeWatchdogAction::Idle;
     }
     if counter > 2 {
@@ -726,14 +748,14 @@ pub const fn plan_pipe_watchdog(programmed: bool, armed: bool, counter: i8) -> P
 /// # Safety
 /// Must run from the single-threaded firmware context that owns pipe state.
 #[cfg(target_arch = "arm")]
-pub fn service_pipe_watchdog_tick() {
-    let pipes = pipes();
+pub fn service_pipe_watchdog_tick(engine: &TxEngine) {
+    let pipes = &engine.mac.pipes;
     let mut nudge = false;
     let mut expired = false;
     for index in 0..4_u8 {
         let pipe = pipes.pipe(index);
         let counter = pipe.watchdog.get() as i8;
-        match plan_pipe_watchdog(pipe.control.get() & 1 != 0, pipe.state.get() == 1, counter) {
+        match plan_pipe_watchdog(pipe.state.get() == PipeState::Armed, counter) {
             PipeWatchdogAction::Idle => (),
             PipeWatchdogAction::Tick => {
                 pipe.watchdog.set(counter.wrapping_sub(1) as u8);
@@ -744,7 +766,7 @@ pub fn service_pipe_watchdog_tick() {
             }
             PipeWatchdogAction::Expired => {
                 expired = true;
-                recover_pipe(pipes, index);
+                recover_pipe(&engine.mac, pipes, index);
             }
         }
     }
@@ -797,15 +819,16 @@ pub fn publish_host_class0_slot(
     if !context.is_host() || pipe >= 4 || slot >= 4 {
         return Err(ProbeBuildError::UnsupportedPublicationShape);
     }
-    let pipes = pipes();
-    if !single_frame_slot_matches(pipes.pipe(pipe).slot(slot), context) {
+    let pipes = &engine.mac.pipes;
+    let contexts = &engine.mac.contexts;
+    if !single_frame_slot_matches(contexts, pipes.pipe(pipe).slot(slot), context) {
         return Err(ProbeBuildError::PipeSlotOwnershipMismatch);
     }
     if pipes.pipe(pipe).hardware_ring(pipe).is_none() {
         return Err(ProbeBuildError::PipeStateUnavailable);
     }
 
-    let protected = context.get().protection.get();
+    let protected = contexts.get(context).protection.get();
     if let Some(timing) = protected {
         let prefix = pipes.pipe(pipe).slot(slot.wrapping_sub(1) & 3);
         if batch != BatchPosition::Only
@@ -816,8 +839,7 @@ pub fn publish_host_class0_slot(
             return Err(ProbeBuildError::PipeSlotOwnershipMismatch);
         }
     }
-    let runtime = &mut engine.probe;
-    if !runtime
+    if !engine
         .backend
         .register_publication(batch, context, pipe, slot)
     {
@@ -825,12 +847,12 @@ pub fn publish_host_class0_slot(
     }
     if protected.is_some() {
         let prefix_index = usize::from(pipe * 4 + (slot.wrapping_sub(1) & 3));
-        runtime.backend.retry[prefix_index].reset();
-        execute_protected_publication(&mut Mmio, pipes, pipe, slot, context);
+        engine.backend.retry[prefix_index].reset();
+        execute_protected_publication(&mut Mmio, &engine.mac, pipe, slot, context);
     } else {
         execute_single_probe_publication(
             &mut Mmio,
-            pipes,
+            &engine.mac,
             SingleProbePublicationInput {
                 pipe,
                 slot,
@@ -874,10 +896,14 @@ impl BatchPosition {
 
 /// A reserved slot must hold exactly the frame being published, with the
 /// frame's response class.
-pub(crate) fn single_frame_slot_matches(slot: &Slot, context: ContextId) -> bool {
+pub(crate) fn single_frame_slot_matches(
+    contexts: &Contexts,
+    slot: &Slot,
+    context: ContextId,
+) -> bool {
     slot.prefix.get().is_none()
         && slot.frame.get() == Some(context)
-        && slot.expected_status.get() == context.get().frame_kind.get()
+        && slot.expected_status.get() == contexts.get(context).frame_kind.get()
 }
 
 /// Final publication sequence for one frame. The caller must validate
@@ -885,7 +911,7 @@ pub(crate) fn single_frame_slot_matches(slot: &Slot, context: ContextId) -> bool
 /// `PIPE_IRQ_TRIGGER` is written, no recoverable error is permitted.
 pub(crate) fn execute_single_probe_publication<M: Hw>(
     mmio: &mut M,
-    pipes: &Pipes,
+    mac: &MacTx,
     input: SingleProbePublicationInput,
 ) -> u8 {
     if input.pipe >= 4 || input.slot >= 4 {
@@ -893,6 +919,7 @@ pub(crate) fn execute_single_probe_publication<M: Hw>(
     }
     let pipe_index = input.pipe;
     let slot_index = input.slot;
+    let pipes = &mac.pipes;
     let pipe = pipes.pipe(pipe_index);
     let slot = pipe.slot(slot_index);
     let Some(ring) = pipe.hardware_ring(pipe_index) else {
@@ -902,7 +929,7 @@ pub(crate) fn execute_single_probe_publication<M: Hw>(
         usize::from(pipe_index),
         usize::from(slot_index),
     ) as u32);
-    let context = input.context.get();
+    let context = mac.context(input.context);
 
     // `current` tracks hardware progress through the batch, so only the first
     // staged frame sets it (vendor: once, before the publish loop). The
@@ -933,7 +960,14 @@ pub(crate) fn execute_single_probe_publication<M: Hw>(
         slot.duration.set(single_frame_slot_duration(timing));
         (timing.frame_kind, context.tx_rate.get())
     };
-    build_frame_duration(mmio, descriptor.raw(), context, response != 0xff, rate);
+    build_frame_duration(
+        mmio,
+        &mac.retry_random,
+        descriptor.raw(),
+        context,
+        response != 0xff,
+        rate,
+    );
     if response != 0xff {
         let flags = mmio.read(descriptor.flags()) | u32::from(response).wrapping_add(0x80);
         mmio.write(descriptor.flags(), flags);
@@ -956,7 +990,7 @@ pub(crate) fn execute_single_probe_publication<M: Hw>(
     let mut quantum = u32::from(pas.txop_limit[queue].get());
     let airtime = context.total_airtime.get() & 0xffff;
     if quantum == 0 {
-        if (context.flags.get() & 0x0fff) >> 10 != 0 {
+        if context.protection.get().is_some() {
             quantum = airtime;
         }
     } else if quantum <= airtime {
@@ -981,10 +1015,9 @@ pub(crate) fn execute_single_probe_publication<M: Hw>(
     pipes.active_tx.set(pipes.active_tx.get().wrapping_add(1));
     // Vendor's publish loop body: mark the slot published and push its duration
     // into the ring, once per slot from producer to `last`.
-    slot.state.set(1);
+    slot.state.set(SlotState::Published);
     mmio.write(ring.duration_fifo(), slot.duration.get());
-    pipe.state.set(1);
-    pipe.control.set(pipe.control.get() | 1);
+    pipe.state.set(PipeState::Armed);
     pipe.watchdog.set(PIPE_WATCHDOG_RELOAD);
     pipe.progressed();
     crate::cpu::drain_write_buffer();
@@ -1015,7 +1048,7 @@ pub(crate) fn finalize_staged_pipe<M: Hw>(
     loop {
         let slot = pipe.slot(slot_index);
         pipes.active_tx.set(pipes.active_tx.get().wrapping_add(1));
-        slot.state.set(1);
+        slot.state.set(SlotState::Published);
         mmio.write(ring.duration_fifo(), slot.duration.get());
         if slot_index == last_slot {
             break;
@@ -1023,8 +1056,7 @@ pub(crate) fn finalize_staged_pipe<M: Hw>(
         slot_index = slot_index.wrapping_add(1) & 3;
     }
 
-    pipe.state.set(1);
-    pipe.control.set(pipe.control.get() | 1);
+    pipe.state.set(PipeState::Armed);
     pipe.watchdog.set(PIPE_WATCHDOG_RELOAD);
     pipe.progressed();
     crate::cpu::drain_write_buffer();
@@ -1036,8 +1068,13 @@ pub(crate) fn finalize_staged_pipe<M: Hw>(
 /// Every slot from `first_slot` through `last_slot` must be reserved by the
 /// caller in this pipe.
 #[cfg(target_arch = "arm")]
-pub fn finalize_staged_host_class0_pipe(pipe: u8, first_slot: u8, last_slot: u8) {
-    if !finalize_staged_pipe(&mut Mmio, pipes(), pipe, first_slot, last_slot) {
+pub fn finalize_staged_host_class0_pipe(
+    engine: &TxEngine,
+    pipe: u8,
+    first_slot: u8,
+    last_slot: u8,
+) {
+    if !finalize_staged_pipe(&mut Mmio, &engine.mac.pipes, pipe, first_slot, last_slot) {
         crate::halt_always!();
     }
 }

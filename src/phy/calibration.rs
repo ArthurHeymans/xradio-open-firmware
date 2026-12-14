@@ -893,7 +893,7 @@ pub fn publish_dynamic_iq_final_state(
         } else {
             &phy.profile0_ready
         }
-        .set(1);
+        .set(true);
     }
 }
 
@@ -2007,7 +2007,7 @@ pub fn run_dynamic_iq_calibration_for_profile(
 ) -> DynamicIqHardwareCalibrationResult {
     let profile = self::state().profile.get();
     if profile != 0 {
-        self::state().profile1_ready.set(1);
+        self::state().profile1_ready.set(true);
         return DynamicIqHardwareCalibrationResult {
             profile_shortcut: true,
             ..DynamicIqHardwareCalibrationResult::default()
@@ -2316,7 +2316,7 @@ pub(super) fn run_iq_calibration_core(
 
     set_calibration_engine_enabled(true);
     let selected_mode = reg_read(0x0abb_80f0) as u8 & 3;
-    if self::state().auxiliary_state.get() == 0 {
+    if !self::state().auxiliary_calibrated.get() {
         let shift_state = reg_read(0x0abb_8680);
         self::state().measurement_shift_state.set(shift_state);
     }
@@ -2363,7 +2363,7 @@ pub(super) fn run_iq_calibration_core(
         scale_i: final_iteration.scale_i,
         scale_q: final_iteration.scale_q,
     };
-    self::state().auxiliary_state.set(1);
+    self::state().auxiliary_calibrated.set(true);
 
     let secondary = if include_secondary {
         let dac_i = rescale_signed(references.coefficient_i, 6, 8) as u8;

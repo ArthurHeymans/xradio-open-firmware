@@ -23,9 +23,10 @@ use crate::radio::Radio;
 use crate::scan::Scan;
 use crate::tx::HostTxDriver;
 use crate::wsm::{
-    encode_join_complete_indication, encode_multi_tx_confirm_header,
-    encode_scan_complete_indication, encode_set_pm_complete_indication,
-    encode_switch_channel_indication, encode_tx_confirm, encode_tx_confirm_entry,
+    TxConfirmation, encode_debug_event, encode_join_complete_indication,
+    encode_multi_tx_confirm_header, encode_scan_complete_indication,
+    encode_set_pm_complete_indication, encode_switch_channel_indication, encode_tx_confirm,
+    encode_tx_confirm_entry,
 };
 use crate::{beacon_loss, command, scan, tx, vif};
 
@@ -55,6 +56,7 @@ struct ManagementConfirmation {
 struct ManagementPermit<'a> {
     firmware: &'a mut Firmware,
     if_id: u8,
+    now: u32,
 }
 
 /// The firmware after startup: the HIF transport, the TX engine and the
@@ -78,8 +80,7 @@ pub struct Firmware {
     /// when it arrived.
     pub(crate) held_request: Option<command::HeldRequest>,
     last_watchdog_tick: u32,
-    watchdog_timer_countdown: u8,
-    /// Timer value of the latest watchdog sample.
+    /// Timer value sampled once at the start of the current pass.
     now: u32,
 }
 
@@ -111,7 +112,6 @@ impl Firmware {
             power_save: crate::power_save::StationPowerSave::new(),
             pending_tx_confirmation: None,
             last_watchdog_tick: 0,
-            watchdog_timer_countdown: 0,
             now: 0,
             held_request: None,
         }
@@ -121,21 +121,21 @@ impl Firmware {
         // SAFETY: the IRQ handler touches only the interrupt records, which
         // every user reads in a critical section.
         unsafe { aarch32_cpu::interrupt::enable() };
+        let mut last_activity = self.activity();
         let mut last_progress = crate::platform::timer_now();
         loop {
-            let before = self.activity();
             self.pass();
-            let now = crate::platform::timer_now();
-            if self.activity() != before {
+            let now = self.now;
+            let activity = self.activity();
+            if activity != last_activity {
                 last_progress = now;
             } else if now.wrapping_sub(last_progress) >= LINGER_US {
                 let budget = self.sleep_budget(now);
                 if budget != 0 {
                     crate::platform::wait_for_event(budget);
-                    // Read the clock in the next pass.
-                    self.watchdog_timer_countdown = 0;
                 }
             }
+            last_activity = activity;
         }
     }
 
@@ -147,7 +147,7 @@ impl Firmware {
             | u32::from(self.pending_indications.set_pm_complete) << 3
             | u32::from(self.pending_tx_confirmation.is_some()) << 4
             | u32::from(self.beacons.unreported().is_some()) << 5
-            | u32::from(tx::host_management_runtime_active(self.tx_engine)) << 6
+            | u32::from(self.tx_engine.publisher_active()) << 6
             | u32::from(self.beacons.signal.unreported().is_some()) << 7
             | u32::from(self.ap.multicast_start_owed()) << 8;
         let activity = self.transport.activity(Activity::new().with(own));
@@ -169,7 +169,7 @@ impl Firmware {
         let timed = [
             self.beacons.wake_in(now),
             self.tx_engine.ba.wake_in(now),
-            tx::aggregate::wake_in(now),
+            tx::aggregate::wake_in(self.tx_engine, now),
             self.scan.wake_in(now),
             self.ap.wake_in(self.configuration.has_beacon()),
             self.power_save.wake_in(now),
@@ -196,7 +196,7 @@ impl Firmware {
         self.radio.settled()
             && self.crypto.settled()
             && self.host_tx_driver.management_runtime_available()
-            && tx::probe_runtime_quiescent(self.tx_engine)
+            && self.tx_engine.quiescent()
             && self.pending_tx_confirmation.is_none()
             && self.held_request.is_none()
             && self.power_save.settled()
@@ -210,6 +210,7 @@ impl Firmware {
     }
 
     fn pass(&mut self) {
+        self.now = crate::platform::timer_now();
         let _ = service_masked_packet_dma_interrupt();
         let _ = self.transport.service_interrupt();
         self.wake_receiver_if_needed();
@@ -218,19 +219,20 @@ impl Firmware {
         // off the request ring. Keep the next free reply's worth of capacity
         // for them instead of letting asynchronous output take it first.
         let host_request_waiting = self.held_request.is_some() || self.transport.request_pending();
-        self.service_tx();
+        self.service_tx(self.now);
         self.publish_indications(host_request_waiting);
         self.publish_tx_confirmations(host_request_waiting);
         self.service_scan(host_request_waiting);
         self.service_rx(host_request_waiting);
         // Not with the receiver dozing: a scan would start from a halted
         // PHY, and a frame would go out unheard. The next pass wakes it.
-        if self.power_save.receiver() == crate::power_save::Receiver::On {
-            self.service_command();
+        if !vif::is_dozing() {
+            self.service_command(self.now);
         }
-        self.ap.service(self.configuration);
+        self.ap
+            .service(self.configuration, self.tx_engine.tbtt_events());
         // Start encrypting what the command lane admitted.
-        self.host_tx_driver.seal(self.crypto, &self.tx_engine.ba);
+        self.host_tx_driver.seal(self.crypto, self.tx_engine);
         self.doze_receiver_if_idle();
     }
 
@@ -240,8 +242,8 @@ impl Firmware {
     /// request to resend. The host reading what we sent it is no reason: the
     /// receiver would stay on until the next beacon.
     fn wake_receiver_if_needed(&mut self) {
-        if let crate::power_save::Receiver::Dozing { .. } = self.power_save.receiver() {
-            let now = crate::platform::timer_now();
+        if vif::is_dozing() {
+            let now = self.now;
             if self.power_save.wants_receiver(now)
                 || self.transport.request_pending()
                 || !self.lanes_settled()
@@ -254,6 +256,7 @@ impl Firmware {
                     crate::halt_always!();
                 }
                 self.power_save.woke();
+                vif::end_doze();
             }
         }
     }
@@ -262,15 +265,18 @@ impl Firmware {
     /// and PHY until just before a selected beacon, bounded by DTIM and BSS
     /// loss.
     fn doze_receiver_if_idle(&mut self) {
-        if !self.power_save.may_doze() || self.scan.active_interface().is_some() || !self.settled()
-        {
+        if !self.power_save.may_doze() || vif::is_scanning() || !self.settled() {
             return;
         }
-        let now = crate::platform::timer_now();
+        let now = self.now;
         if let Some(wake_at) = self.power_save.doze_until(now, self.beacons.wake_in(now)) {
             #[cfg(target_arch = "arm")]
-            if crate::phy::doze_receiver() {
-                self.power_save.dozed(wake_at);
+            if vif::begin_doze() {
+                if crate::phy::doze_receiver() {
+                    self.power_save.dozed(wake_at);
+                } else {
+                    vif::end_doze();
+                }
             }
         }
     }
@@ -283,30 +289,23 @@ impl Firmware {
         // delivering statuses for a wedged pipe.
         #[cfg(target_arch = "arm")]
         {
-            let (next_countdown, sample_timer) =
-                tx::advance_watchdog_timer_divider(self.watchdog_timer_countdown);
-            self.watchdog_timer_countdown = next_countdown;
-            if sample_timer {
-                let now = crate::platform::timer_now();
-                self.now = now;
-                // The vendor-shaped five-tick expiry takes about one second. A
-                // stuck pipe remains armed during that window and blocks every
-                // new reservation for the pipe. Retirement cannot help because
-                // it only runs from a delivered status.
-                if now.wrapping_sub(self.last_watchdog_tick) >= WATCHDOG_PERIOD_US {
-                    self.last_watchdog_tick = now;
-                    tx::service_pipe_watchdog_tick();
-                }
-                tx::service_response_timeouts(now);
+            let now = self.now;
+            // The vendor-shaped five-tick expiry takes about one second. A
+            // stuck pipe remains armed during that window and blocks every
+            // new reservation for the pipe. Retirement cannot help because
+            // it only runs from a delivered status.
+            if now.wrapping_sub(self.last_watchdog_tick) >= WATCHDOG_PERIOD_US {
+                self.last_watchdog_tick = now;
+                tx::service_pipe_watchdog_tick(self.tx_engine);
             }
+            tx::service_response_timeouts(self.tx_engine, now);
         }
     }
 
-    fn service_tx(&mut self) {
+    fn service_tx(&mut self, now: u32) {
         // A firmware BlockAck frame (ADDBA request, BlockAckReq) holds back new
         // data batches until the MAC has no data frame, then goes out through
         // the management publisher.
-        let now = crate::platform::timer_now();
         let key_change_pending = command::key_change_pending(self);
         let block_ack_waiting = !key_change_pending
             && vif::active_interface().is_some()
@@ -318,16 +317,16 @@ impl Firmware {
                         self.host_tx_driver.bar_ready(link, tid, ssn)
                     })
                     .is_some());
-        self.host_tx_driver.seal(self.crypto, &self.tx_engine.ba);
+        self.host_tx_driver.seal(self.crypto, self.tx_engine);
         self.host_tx_driver.service(
             self.tx_engine,
             self.radio.fifo(),
-            !tx::host_management_runtime_active(self.tx_engine) && !block_ack_waiting,
+            !self.tx_engine.publisher_active() && !block_ack_waiting,
         );
 
         let management_runtime_available = self.host_tx_driver.management_runtime_available();
 
-        if (management_runtime_available || tx::host_management_runtime_active(self.tx_engine))
+        if (management_runtime_available || self.tx_engine.publisher_active())
             && self.pending_tx_confirmation.is_none()
             && let tx::HostManagementTxReport::Completed {
                 owner,
@@ -336,7 +335,7 @@ impl Firmware {
                 ack_failures,
             } = tx::service_host_management_tx(self.tx_engine, self.crypto, None, 32)
         {
-            let completed_at = crate::platform::timer_now();
+            let completed_at = now;
             match owner {
                 tx::ManagementOwner::BlockAck => self.tx_engine.ba.completed(completed_at),
                 tx::ManagementOwner::PowerSave => {
@@ -357,15 +356,16 @@ impl Firmware {
         // unheard, and their retries keep the publisher from the scan's
         // probes.
         if !key_change_pending
-            && self.scan.active_interface().is_none()
+            && !vif::is_scanning()
             && self.pending_tx_confirmation.is_none()
-            && !tx::host_management_runtime_active(self.tx_engine)
+            && !self.tx_engine.publisher_active()
             && self.host_tx_driver.hardware_idle()
             && let Some(if_id) = vif::active_interface()
         {
             ManagementPermit {
                 firmware: self,
                 if_id,
+                now,
             }
             .publish();
         }
@@ -374,7 +374,11 @@ impl Firmware {
 
 impl ManagementPermit<'_> {
     fn publish(self) {
-        let Self { firmware, if_id } = self;
+        let Self {
+            firmware,
+            if_id,
+            now,
+        } = self;
         // Recompute after servicing completions. A cached answer can send
         // the just-completed frame twice.
         if let Some((link, frame)) = firmware
@@ -382,19 +386,16 @@ impl ManagementPermit<'_> {
             .block_ack_response()
             .map(|frame| (0, frame))
             .or_else(|| {
-                firmware
-                    .tx_engine
-                    .ba
-                    .outgoing_with(crate::platform::timer_now(), |link, tid, ssn| {
-                        firmware.host_tx_driver.bar_ready(link, tid, ssn)
-                    })
+                firmware.tx_engine.ba.outgoing_with(now, |link, tid, ssn| {
+                    firmware.host_tx_driver.bar_ready(link, tid, ssn)
+                })
             })
         {
             let tid = frame.tid();
             let ssn = firmware.host_tx_driver.window_start(
                 link,
                 tid,
-                tx::next_sequence(if_id, link, tid),
+                tx::next_sequence(firmware.tx_engine, if_id, link, tid),
             );
             // A response names its requester; a request goes to the link's peer.
             let recipient = vif::link_peer(if_id, link);
@@ -418,7 +419,7 @@ impl ManagementPermit<'_> {
                 other => other,
             };
             let sessions = firmware.tx_engine.ba.link(link);
-            let sent_at = crate::platform::timer_now();
+            let sent_at = now;
             match tracked {
                 // Answering the peer: nothing to track once it is out.
                 tx::ba::Outgoing::AddbaResponse { .. } => firmware.radio.block_ack_response_sent(),
@@ -430,10 +431,7 @@ impl ManagementPermit<'_> {
                 // Unsendable: drop it rather than hold data back forever.
                 _ => sessions.sent(tracked, sent_at),
             }
-        } else if let Some(pm) = firmware.power_save.outgoing(crate::platform::timer_now()) {
-            // Not `self.now`, the watchdog's sample: traffic is timed with
-            // the timer itself, and an older `now` reads as a long idle.
-            let now = crate::platform::timer_now();
+        } else if let Some(pm) = firmware.power_save.outgoing(now) {
             if tx::publish_power_save_null(firmware.tx_engine, firmware.crypto, if_id, pm) {
                 firmware.power_save.published(now);
             } else {
@@ -462,7 +460,7 @@ impl Firmware {
             self.pending_indications.channel_switch = false;
         }
         // Off channel no beacon can arrive.
-        if self.scan.active_interface().is_some() {
+        if vif::is_scanning() {
             self.beacons.restart(self.now);
         } else {
             self.beacons.poll(self.now);
@@ -471,18 +469,14 @@ impl Firmware {
             && !host_request_waiting
             && self
                 .transport
-                .publish_with(|output| command::encode_debug_event(event.event_id(), 0, output))
+                .publish_with(|output| encode_debug_event(event.event_id(), 0, output).ok())
         {
             self.beacons.reported();
         }
         if let Some(average) = self.beacons.signal.unreported()
             && !host_request_waiting
             && self.transport.publish_with(|output| {
-                command::encode_debug_event(
-                    crate::signal::EVENT_RCPI_RSSI,
-                    u32::from(average),
-                    output,
-                )
+                encode_debug_event(crate::signal::EVENT_RCPI_RSSI, u32::from(average), output).ok()
             })
         {
             self.beacons.signal.reported();
@@ -516,10 +510,7 @@ impl Firmware {
             && self.transport.publish_with(|output| {
                 encode_tx_confirm(
                     self.configuration.tx_confirm_format(),
-                    packet_id,
-                    status,
-                    tx_rate,
-                    ack_failures,
+                    TxConfirmation::simple(packet_id, status, tx_rate, ack_failures),
                     output,
                 )
                 .ok()
@@ -552,6 +543,7 @@ impl Firmware {
             return;
         }
         let host_tx_driver = &mut *self.host_tx_driver;
+        let tx_engine = &*self.tx_engine;
         let _ = self
             .transport
             .publish_with_deferred_releases(|output, release_token| {
@@ -559,17 +551,20 @@ impl Firmware {
                     crate::halt_always!();
                 };
                 for index in 0..count {
-                    let Some((confirmation, release)) = host_tx_driver.take_confirmation() else {
+                    let Some((confirmation, release)) = host_tx_driver.take_confirmation(tx_engine)
+                    else {
                         crate::halt_always!();
                     };
                     if encode_tx_confirm_entry(
                         format,
-                        confirmation.packet_id,
-                        confirmation.status,
-                        confirmation.tx_rate,
-                        confirmation.ack_failures,
-                        confirmation.flags,
-                        confirmation.rate_try,
+                        TxConfirmation {
+                            packet_id: confirmation.packet_id,
+                            status: confirmation.status,
+                            tx_rate: confirmation.tx_rate,
+                            ack_failures: confirmation.ack_failures,
+                            flags: confirmation.flags,
+                            rate_try: confirmation.rate_try,
+                        },
                         8 + index * format.entry_len(),
                         output,
                     )
@@ -589,7 +584,11 @@ impl Firmware {
         // a full ring from overwriting an unreclaimed zero-copy RX token.
         if self.pending_scan_completion.is_none() {
             self.radio.reclaim(self.transport);
+            let scanning = vif::is_scanning();
             self.pending_scan_completion = self.scan.service(self.tx_engine, self.radio);
+            if scanning && self.pending_scan_completion.is_some() {
+                vif::finish_scan();
+            }
         }
 
         let mut probe_ssid = [0_u8; scan::MAX_SSID_LEN];
@@ -620,9 +619,9 @@ impl Firmware {
             tx::ActiveProbeReport::Completed {
                 opportunity,
                 context,
-                status,
+                status: _,
             } => {
-                if !self.scan.complete_probe(opportunity, status) {
+                if !self.scan.complete_probe(opportunity) {
                     loop {
                         core::hint::spin_loop();
                     }
@@ -669,10 +668,10 @@ impl Firmware {
         // until the host declared the AP lost.
         let reserve = u32::from(host_request_waiting);
         if self.pending_scan_completion.is_none() && self.transport.spare_publications() > reserve {
-            if let (Some(if_id), Some(channel)) =
-                (self.scan.active_interface(), self.scan.active_channel())
-            {
-                if let Some(indication) = self.radio.poll_scan_indication(if_id, channel) {
+            if let Some(if_id) = vif::scanning_interface() {
+                if let Some(channel) = self.scan.active_channel()
+                    && let Some(indication) = self.radio.poll_scan_indication(if_id, channel)
+                {
                     self.transport.publish_radio(indication);
                 }
             } else if let Some(if_id) = vif::active_interface() {
@@ -680,7 +679,7 @@ impl Firmware {
                 if let Some(indication) = self.radio.poll_joined_indication(
                     if_id,
                     channel,
-                    &self.tx_engine.ba,
+                    self.tx_engine,
                     &mut self.beacons,
                     &mut self.power_save,
                     self.crypto,
@@ -709,7 +708,7 @@ impl Firmware {
         }
     }
 
-    fn service_command(&mut self) {
+    fn service_command(&mut self, now: u32) {
         // Vendor `hif_rx_process()` dispatches exactly one completed request
         // per invocation, then reschedules itself if another descriptor is
         // already ready. Keep that cooperative boundary instead of batching
@@ -726,6 +725,6 @@ impl Firmware {
         // which is why it can discard unmatched statuses and lean on the
         // watchdog. The management publisher this gate was protecting is
         // already gated separately where it is serviced.
-        crate::command::service_one(self);
+        crate::command::service_one(self, now);
     }
 }

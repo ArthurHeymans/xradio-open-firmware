@@ -65,11 +65,12 @@ impl<T> BootValue<T> {
     }
 }
 
-static HIF_RING_STATE: SingleBootCell<HifRingState> = SingleBootCell::new();
-static HIF_QUEUES: SingleBootCell<HifQueues> = SingleBootCell::new();
+static HIF_RING_STATE: BootValue<HifRingState> = BootValue::new(HifRingState::new());
+static HIF_QUEUES: BootValue<HifQueues> = BootValue::new(HifQueues::new());
 static TRANSPORT: SingleBootCell<Transport> = SingleBootCell::new();
-static RESPONSE_SCRATCH: SingleBootCell<[u8; SHARED_BUFFER_SIZE]> = SingleBootCell::new();
-static HOST_TX_DRIVER: SingleBootCell<HostTxDriver> = SingleBootCell::new();
+static RESPONSE_SCRATCH: BootValue<[u8; SHARED_BUFFER_SIZE]> =
+    BootValue::new([0; SHARED_BUFFER_SIZE]);
+static HOST_TX_DRIVER: BootValue<HostTxDriver> = BootValue::new(HostTxDriver::new());
 static TX_ENGINE: BootValue<tx::TxEngine> = BootValue::new(tx::TxEngine::new());
 static CRYPTO: BootValue<Crypto> = BootValue::new(Crypto::new());
 static RADIO: BootValue<Radio> = BootValue::new(Radio::new());
@@ -170,34 +171,15 @@ xr819_exception_common:
     "#
 );
 
-#[unsafe(no_mangle)]
-#[used]
-static STARTUP_DEBUG_STAGE: u32 = u32::MAX;
-
-fn debug_stop(stage: u32, marker: u32) {
-    let selected = unsafe { (&raw const STARTUP_DEBUG_STAGE).read_volatile() };
-    if selected == stage {
-        let _ = marker;
-        loop {
-            core::hint::spin_loop();
-        }
-    }
-}
-
 /// Runs in SYS mode on the SYS stack, after aarch32-rt zeroed .bss.
 #[entry]
 fn main() -> ! {
     initialize_runtime_state();
 
-    debug_stop(0, 0x5354_4700);
     prepare_main_control();
-    debug_stop(1, 0x5354_4701);
     prepare_memory_and_interrupts();
-    debug_stop(2, 0x5354_4702);
     prepare_high_platform_support();
-    debug_stop(3, 0x5354_4703);
     prepare_dma_and_clocks();
-    debug_stop(4, 0x5354_4704);
 
     if !try_activate_hif(1_000_000) {
         loop {
@@ -205,7 +187,6 @@ fn main() -> ! {
         }
     }
 
-    debug_stop(5, 0x5354_4705);
     register_post_activation_interrupts();
     let crypto = unsafe { CRYPTO.take() };
     // SAFETY: HIF input buffer 0 carries nothing before the transport starts.
@@ -213,12 +194,11 @@ fn main() -> ! {
     unsafe {
         crypto.run_self_test();
     }
-    let hif_ring_state = unsafe { HIF_RING_STATE.init_with(HifRingState::new) };
-    let hif_queues = unsafe { HIF_QUEUES.init_with(HifQueues::new) };
+    let hif_ring_state = unsafe { HIF_RING_STATE.take() };
+    let hif_queues = unsafe { HIF_QUEUES.take() };
     let transport =
         unsafe { TRANSPORT.init_with(|| Transport::initialize(hif_ring_state, hif_queues)) };
     let tx_engine = unsafe { TX_ENGINE.take() };
-    debug_stop(6, 0x5354_4706);
 
     // Vendor 0x9ac calls packet-DMA initialization immediately after 0x94c.
     prepare_packet_dma();
@@ -229,7 +209,6 @@ fn main() -> ! {
     let radio = unsafe { RADIO.take() };
     radio.initialize();
     register_packet_dma_interrupts();
-    debug_stop(8, 0x5354_4708);
 
     // Vendor 0x16d24 performs the complete 0x16ac6 software and hardware
     // setup before setting MAC control bit 11. Policy remains inactive until a
@@ -237,16 +216,15 @@ fn main() -> ! {
     {
         initialize_mac_software_state();
         initialize_mac_core_mode0();
-        if let Err(_error) = mac::initialize_startup_state(1_000_000) {
+        if let Err(_error) = mac::initialize_startup_state(tx_engine, 1_000_000) {
             loop {
                 core::hint::spin_loop();
             }
         }
-        mac::initialize_tx_pipe_state();
+        mac::initialize_tx_pipe_state(tx_engine);
     }
     // Vendor `0xc80` is the final hardware-visible step before `0x158fc`.
     enable_packet_controller();
-    debug_stop(9, 0x5354_4709);
 
     let startup_label: &[u8] = b"XR819 open Rust native";
 
@@ -275,8 +253,8 @@ fn main() -> ! {
     // Command responses and retained class-0 confirmations are copied into
     // their original 1632-byte request buffers before publication. This buffer
     // is scratch only and is never exposed through a HIF descriptor.
-    let response_scratch = unsafe { RESPONSE_SCRATCH.init_with(|| [0; SHARED_BUFFER_SIZE]) };
-    let host_tx_driver = unsafe { HOST_TX_DRIVER.init_with(HostTxDriver::new) };
+    let response_scratch = unsafe { RESPONSE_SCRATCH.take() };
+    let host_tx_driver = unsafe { HOST_TX_DRIVER.take() };
     let firmware = Firmware::new(
         transport,
         tx_engine,

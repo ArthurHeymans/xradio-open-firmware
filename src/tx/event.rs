@@ -1,5 +1,4 @@
 use crate::global::Global;
-use core::cell::Cell;
 
 use super::*;
 
@@ -118,7 +117,7 @@ pub(crate) fn capture_mac_fatal_postmortem<M: Hw>(
     output.current_pipe = u32::from(pipes.latched.get());
     output.current_pipe_record = u32::from(pipes.current_pipe.get());
     output.current_slot = u32::from(pipes.current_slot.get());
-    output.pipe_busy = u32::from(pipes.busy.get());
+    output.pipe_busy = u32::from(pipes.busy());
     output.event_readiness = mmio.read(MAC_EVENT_READINESS);
     output.pipe_irq_pending = mmio.read(PIPE_IRQ_PENDING);
     output.pipe_irq_trigger = mmio.read(PIPE_IRQ_TRIGGER);
@@ -168,14 +167,18 @@ pub(crate) fn read_cpsr() -> u32 {
 /// The caller must own the destructive MAC event consumer. This function never
 /// returns and the record may only be reused after a full firmware reset.
 #[cfg(target_arch = "arm")]
-pub fn enter_mac_fatal_quiescence(event: MacEvent, saved_scheduler_word: SchedulerWord) -> ! {
+pub(crate) fn enter_mac_fatal_quiescence(
+    pipes: &Pipes,
+    event: MacEvent,
+    saved_scheduler_word: SchedulerWord,
+) -> ! {
     let cpsr = read_cpsr();
     let record = MAC_FATAL_POSTMORTEM.get();
     unsafe { core::ptr::addr_of_mut!((*record).valid).write_volatile(0) };
     unsafe {
         capture_mac_fatal_postmortem(
             &mut Mmio,
-            pipes(),
+            pipes,
             event,
             saved_scheduler_word,
             cpsr,
@@ -194,7 +197,7 @@ pub fn enter_mac_fatal_quiescence(event: MacEvent, saved_scheduler_word: Schedul
         let postmortem = &*record;
         let pipe = postmortem.current_pipe_record as u8 & 3;
         let slot = postmortem.current_slot as u8 & 3;
-        let record = pipes().pipe(pipe);
+        let record = pipes.pipe(pipe);
         let command = packet_ram::tx_command(usize::from(pipe), usize::from(slot));
         let hardware_ring = record.hardware_ring(pipe);
         let ring_word = hardware_ring
@@ -231,7 +234,7 @@ pub fn enter_mac_fatal_quiescence(event: MacEvent, saved_scheduler_word: Schedul
             u32::from(record.producer.get())
                 | (u32::from(record.last.get()) << 8)
                 | (u32::from(record.current.get()) << 16)
-                | (u32::from(record.state.get()) << 24),
+                | (u32::from(record.state.get().code()) << 24),
             cursor_command as u32,
             cursor_command_word_0,
             cursor_command_word_14,
@@ -256,8 +259,8 @@ pub fn enter_mac_fatal_quiescence(event: MacEvent, saved_scheduler_word: Schedul
 /// Pipe records, frame nodes, completion state, and MMIO must be valid and
 /// exclusively owned by the caller.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_txp_pipe_tx_status(status: u8) {
-    let pipes = pipes();
+pub(crate) fn service_txp_pipe_tx_status(mac: &MacTx, status: u8) {
+    let pipes = &mac.pipes;
     let pipe_index = pipes.latched.get() & 3;
     let pipe = pipes.pipe(pipe_index);
     let current = pipe.current.get();
@@ -265,10 +268,10 @@ pub(crate) fn service_txp_pipe_tx_status(status: u8) {
     pipes.publish_current(pipe_index);
 
     let input = OrdinaryTxPipeStatusInput {
-        pipe_active: pipe.state.get() == 1,
+        pipe_active: pipe.state.get() == PipeState::Armed,
         expected_status: slot.expected_status.get(),
         slot_state: slot.state.get(),
-        global_busy: pipes.busy.get(),
+        global_busy: pipes.busy(),
         pipe_current: current,
         pipe_last: pipe.last.get(),
         pipe_status: pipe.watchdog.get(),
@@ -279,7 +282,7 @@ pub(crate) fn service_txp_pipe_tx_status(status: u8) {
     }
 
     // This write must precede the busy/suppression decision.
-    slot.state.set(5);
+    slot.state.set(SlotState::StatusSeen);
     let OrdinaryTxPipeStatusPlan::Complete {
         initialize_pipe_status,
         cursor,
@@ -296,11 +299,11 @@ pub(crate) fn service_txp_pipe_tx_status(status: u8) {
     if slot.prefix.get().is_none() {
         let _ = crate::backoff::reset(
             crate::backoff::banks(),
-            live.context.get().interface.get(),
+            mac.context(live.context).interface.get(),
             QUEUE_TO_ACCESS_CATEGORY[usize::from(pipe_index)],
         );
     }
-    complete_tx_pipe_slot(live, 0);
+    complete_tx_pipe_slot(mac, live, 0);
     if slot.prefix.get() == Some(super::Protection::Rts) {
         // The status of an RTS slot is its CTS.
         crate::counters::bump(crate::counters::Counter::RtsSuccess);
@@ -316,57 +319,64 @@ pub(crate) fn service_txp_pipe_tx_status(status: u8) {
 /// Bit-24 TX status for one popped event.
 #[cfg(target_arch = "arm")]
 pub(crate) fn service_tx_status(
+    mac: &MacTx,
     backend: &mut SingleProbeMacBackend,
     event: MacEvent,
     status: u8,
     saved_scheduler_word: SchedulerWord,
 ) {
     {
-        let pipe = pipes().latched.get() & 3;
+        let pipe = mac.pipes.latched.get() & 3;
         let pending_mask = saved_scheduler_word.raw() & (0x100_u32 << pipe);
         if pending_mask != 0 && matches!(status, 4 | 0x19) {
-            service_tx_retry(backend, pending_mask);
+            service_tx_retry(mac, backend, pending_mask);
             return;
         }
 
         if !(event.event_type == 0x39 && status == 6) {
-            service_txp_pipe_tx_status(status);
+            service_txp_pipe_tx_status(mac, status);
         }
         if !event.pipe_service_marker || pending_mask == 0 {
             return;
         }
 
-        let record = pipes().pipe(pipe);
-        if record.state.get() != 1 || record.current_slot().expected_status.get() == status {
+        let record = mac.pipes.pipe(pipe);
+        if record.state.get() != PipeState::Armed
+            || record.current_slot().expected_status.get() == status
+        {
             return;
         }
         let mismatch = backend.mismatch[usize::from(pipe)].wrapping_add(1);
         backend.mismatch[usize::from(pipe)] = mismatch;
         if mismatch > 2 {
-            service_tx_retry(backend, pending_mask);
+            service_tx_retry(mac, backend, pending_mask);
         }
     }
 }
 
 /// Pipe-phase effects of an event with bit 25 set (`0x9ee4..`).
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_pipe_phase(backend: &mut SingleProbeMacBackend, event: MacEvent) {
+pub(crate) fn service_pipe_phase(
+    mac: &MacTx,
+    backend: &mut SingleProbeMacBackend,
+    event: MacEvent,
+) {
     {
         let pipe = event.pipe_index();
         if let Some(pipe) = pipe {
-            pipes().latched.set(pipe);
+            mac.pipes.latched.set(pipe);
         }
         match event.phase {
             2 => match pipe {
                 Some(pipe) => {
-                    SEQUENCING.sequence_pending.set(false);
-                    service_pipe_tx_start(pipe);
+                    mac.pending_sequence.set(None);
+                    service_pipe_tx_start(mac, pipe);
                 }
-                None => service_mac_irq_count_status(event.event_type),
+                None => service_mac_irq_count_status(mac, event.event_type),
             },
             3 | 1 if event.phase == 3 || event.event_type == 0x19 => {
-                if SEQUENCING.sequence_pending.get() {
-                    let index = usize::from(SEQUENCING.sequence_slot.get());
+                if let Some(slot) = mac.pending_sequence.get() {
+                    let index = usize::from(slot);
                     let duration = packet_ram::duration_word(index);
                     write_u16(duration, read_u16(duration).wrapping_add(0x10) & !0x0f);
                 }
@@ -375,7 +385,7 @@ pub(crate) fn service_pipe_phase(backend: &mut SingleProbeMacBackend, event: Mac
                     // mismatch count with every success, so only mismatches
                     // in a row force a retry.
                     backend.mismatch[usize::from(pipe & 3)] = 0;
-                    service_pipe_tx_success(pipe);
+                    service_pipe_tx_success(mac, pipe);
                 }
             }
             _ => {}
@@ -386,14 +396,14 @@ pub(crate) fn service_pipe_phase(backend: &mut SingleProbeMacBackend, event: Mac
 /// Every effect of one destructively consumed MAC event. There is no
 /// rejection or deferral path.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_mac_event(backend: &mut SingleProbeMacBackend, event: MacEvent) {
+pub(crate) fn service_mac_event(mac: &MacTx, backend: &mut SingleProbeMacBackend, event: MacEvent) {
     {
         trace_mac_event(event.raw);
         if event.beacon_marker {
-            crate::ap::TBTT_EVENTS.set(crate::ap::TBTT_EVENTS.get().wrapping_add(1));
+            mac.tbtt_events.set(mac.tbtt_events.get().wrapping_add(1));
         }
         if event.pipe_marker {
-            service_pipe_phase(backend, event);
+            service_pipe_phase(mac, backend, event);
         }
         // One scheduler-word snapshot serves both bit-23 service and bit-24
         // status, even though bit-23 acknowledgement changes the register.
@@ -403,12 +413,12 @@ pub(crate) fn service_mac_event(backend: &mut SingleProbeMacBackend, event: MacE
             SchedulerWord::new(0)
         };
         if event.pipe_service_marker && saved.raw() & 0x0000_f0ff != 0 {
-            execute_mac_pipe_service(&mut Mmio, pipes(), saved, |descriptor, frame| {
-                backend.program_random_backoff(descriptor, frame)
+            execute_mac_pipe_service(&mut Mmio, &mac.pipes, saved, |descriptor, frame| {
+                backend.program_random_backoff(&mac.contexts, &mac.retry_random, descriptor, frame)
             });
         }
         if let Some(status) = event.completion_status() {
-            service_tx_status(backend, event, status, saved);
+            service_tx_status(mac, backend, event, status, saved);
         }
         if event.sideband_marker {
             // Sideband capture (`0x9ff8`). Nothing consumes the value; the read
@@ -419,7 +429,7 @@ pub(crate) fn service_mac_event(backend: &mut SingleProbeMacBackend, event: MacE
 }
 
 #[cfg(target_arch = "arm")]
-pub(crate) fn terminal_probe_backend_fault(pipe: u8) -> ! {
+pub(crate) fn terminal_probe_backend_fault(pipes: &Pipes, pipe: u8) -> ! {
     let event = MacEvent {
         raw: (1 << 30) | (u32::from(pipe & 3) << 18),
         event_type: 0,
@@ -434,7 +444,7 @@ pub(crate) fn terminal_probe_backend_fault(pipe: u8) -> ! {
         sideband_marker: false,
     };
     let saved = capture_pipe_scheduler_word(&mut Mmio);
-    enter_mac_fatal_quiescence(event, saved)
+    enter_mac_fatal_quiescence(pipes, event, saved)
 }
 
 /// Bounded destructive MAC event FIFO loop (`mac_irq_handler`, `0x9eb4`).
@@ -444,14 +454,18 @@ pub(crate) fn terminal_probe_backend_fault(pipe: u8) -> ! {
 /// The caller must exclusively own `0x09c00a20/24`, all MAC pipe state, and
 /// completion processing for the entire call. A fatal event never returns.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_mac_event_fifo(backend: &mut SingleProbeMacBackend, max_events: u32) {
+pub(crate) fn service_mac_event_fifo(
+    mac: &MacTx,
+    backend: &mut SingleProbeMacBackend,
+    max_events: u32,
+) {
     if max_events == 0 {
         return;
     }
     let mut processed = 0_u32;
     let mut raw = read_u32(crate::platform::mac_register(0x0a20));
     while let Some(event) = MacEvent::decode(raw) {
-        service_mac_event(backend, event);
+        service_mac_event(mac, backend, event);
         backend.serviced = backend.serviced.wrapping_add(1);
         processed += 1;
         if processed == max_events || (read_u32(MAC_EVENT_READINESS as usize) as i32) < 0 {
@@ -461,34 +475,12 @@ pub(crate) fn service_mac_event_fifo(backend: &mut SingleProbeMacBackend, max_ev
     }
 }
 
-/// State TX keeps across MAC events: the PHY operation it drives around a
-/// scheduler pass, and the duration word whose sequence number advances when
-/// the frame that used it ends.
-pub(crate) struct TxSequencing {
-    /// PHY operation: 1 stopped, 2 TX finished, 3 started, 4 TX programmed.
-    pub(crate) phy_operation: Cell<u8>,
-    /// `sequence_slot` names a duration word the next TX end advances.
-    pub(crate) sequence_pending: Cell<bool>,
-    pub(crate) sequence_slot: Cell<u8>,
-}
-
-static SEQUENCING: Global<TxSequencing> = Global::new(TxSequencing {
-    phy_operation: Cell::new(0),
-    sequence_pending: Cell::new(false),
-    sequence_slot: Cell::new(0),
-});
-
-/// Records the PHY operation state the receive path leaves behind.
-pub fn set_phy_operation(state: u8) {
-    SEQUENCING.phy_operation.set(state);
-}
-
 /// Command-3 path through `phy_state_cmd_dispatch` (Thumb `0x16fa0`): lock
 /// the programmed TX PHY.
 pub fn dispatch_phy_command_3() {
     let global_state = &crate::phy::state().retained_state;
-    if global_state.get() == 4 {
-        global_state.set(5);
+    if global_state.get() == crate::phy::PhyRetainedState::Programmed {
+        global_state.set(crate::phy::PhyRetainedState::Locked);
     }
 }
 
@@ -498,9 +490,9 @@ pub fn dispatch_phy_command_3() {
 ///
 /// # Safety
 /// The PHY MMIO blocks must be exclusively owned.
-pub fn dispatch_phy_command_2() -> u8 {
+pub fn dispatch_phy_command_2() -> crate::phy::PhyRetainedState {
     let global_state = &crate::phy::state().retained_state;
-    if global_state.get() != 5 {
+    if global_state.get() != crate::phy::PhyRetainedState::Locked {
         {
             write_u32(0x0abb_8004, read_u32(0x0abb_8004) | 0x800);
             write_u32(0x0abb_8014, 0x0014_00c8);
@@ -512,7 +504,7 @@ pub fn dispatch_phy_command_2() -> u8 {
             write_u32(0x0abb_800c, control & !0x3040);
             write_u32(0x0abb_800c, control | 0x00e4_0e20);
         }
-        global_state.set(4);
+        global_state.set(crate::phy::PhyRetainedState::Programmed);
     }
     global_state.get()
 }
@@ -520,11 +512,16 @@ pub fn dispatch_phy_command_2() -> u8 {
 /// Next `(global_state, phy_operation)` for command 1 (`pac_phy_start_op`):
 /// enter state 3 unless a TX PHY transition is already in flight (`4`, waiting
 /// for command 3 on TX completion) or already locked (`5`).
-pub(crate) const fn next_phy_operation_1_state(global_state: u8) -> u8 {
-    if matches!(global_state, 4 | 5) {
+pub(crate) const fn next_phy_operation_1_state(
+    global_state: crate::phy::PhyRetainedState,
+) -> crate::phy::PhyRetainedState {
+    if matches!(
+        global_state,
+        crate::phy::PhyRetainedState::Programmed | crate::phy::PhyRetainedState::Locked
+    ) {
         global_state
     } else {
-        3
+        crate::phy::PhyRetainedState::Idle
     }
 }
 
@@ -536,24 +533,25 @@ pub(crate) const fn next_phy_operation_1_state(global_state: u8) -> u8 {
 /// PHY operation state must be exclusively owned.
 #[cfg(target_arch = "arm")]
 pub fn start_phy_operation_1() {
-    let global_state = &crate::phy::state().retained_state;
-    let next = next_phy_operation_1_state(global_state.get());
-    global_state.set(next);
-    SEQUENCING.phy_operation.set(next);
+    let phy = crate::phy::state();
+    let next = next_phy_operation_1_state(phy.retained_state.get());
+    phy.retained_state.set(next);
+    phy.operation
+        .set(crate::phy::PhyOperation::from_retained(next));
     // The vendor also starts a 10 s PHY operation timeout here. Nothing in
     // this firmware handles its expiry, and timer 1 wakes the main loop.
 }
 
 /// Pipe TX success (`0x9cdc`): the MAC finished the current slot.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
-    let pipes = pipes();
+pub(crate) fn service_pipe_tx_success(mac: &MacTx, pipe_index: u8) {
+    let pipes = &mac.pipes;
     let pipe = pipes.pipe(pipe_index);
     let current = pipe.current.get();
     let slot = pipe.slot(current);
 
-    pipes.busy.set(false);
-    slot.state.set(3);
+    pipes.end_retry(pipe_index, current);
+    slot.state.set(SlotState::Transmitted);
     slot.transmitted_at.set(crate::platform::timer_now());
     pipe.progressed();
 
@@ -563,11 +561,11 @@ pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
     // through the status event the MAC raises once the response arrives. A
     // success the watchdog's recovery overtook finds the pipe disarmed and its
     // slots empty, and is ignored, as the vendor's is.
-    if pipe_state == 1 && retry_rate == 0xff {
+    if pipe_state == PipeState::Armed && retry_rate == 0xff {
         let Some(current_slot) = LiveTxSlot::new(pipes, pipe_index, current) else {
             crate::halt_always!();
         };
-        let context = current_slot.context.get();
+        let context = mac.context(current_slot.context);
         let flags = context.flags.get();
         if slot.prefix.get().is_none()
             && success_marker_resets_backoff(pipe_state, retry_rate, flags)
@@ -584,7 +582,7 @@ pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
             let mut index = pipe.producer.get();
             loop {
                 if let Some(live) = LiveTxSlot::new(pipes, pipe_index, index) {
-                    complete_tx_pipe_slot(live, 0);
+                    complete_tx_pipe_slot(mac, live, 0);
                 } else if pipe.slot(index).prefix.get().is_none() {
                     crate::halt_always!();
                 }
@@ -598,15 +596,16 @@ pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
         } else {
             // A CTS-to-self needs no response, but is not a host completion.
             if slot.prefix.get().is_some() {
-                complete_tx_pipe_slot(current_slot, 0);
+                complete_tx_pipe_slot(mac, current_slot, 0);
             }
             pipe.current.set(current.wrapping_add(1) & 3);
         }
     }
 
-    if SEQUENCING.phy_operation.get() == 4 {
+    let operation = &crate::phy::state().operation;
+    if operation.get() == crate::phy::PhyOperation::TxProgrammed {
         dispatch_phy_command_3();
-        SEQUENCING.phy_operation.set(2);
+        operation.set(crate::phy::PhyOperation::TxFinished);
     }
 }
 
@@ -619,29 +618,32 @@ pub(crate) fn service_pipe_tx_success(pipe_index: u8) {
 /// Pipe/slot/frame records, packet headers, duration tables and PHY MMIO must
 /// be valid and exclusively owned.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_pipe_tx_start(pipe: u8) {
+pub(crate) fn service_pipe_tx_start(mac: &MacTx, pipe: u8) {
     {
-        let pipes = pipes();
+        let pipes = &mac.pipes;
         let record = pipes.pipe(pipe);
         let current = record.current.get();
-        if record.state.get() == 0 {
+        if record.state.get() == PipeState::Idle {
             return;
         }
         let Some(live_slot) = LiveTxSlot::new(pipes, pipe, current) else {
             crate::halt_always!();
         };
 
-        record.slot(current).state.set(2);
+        record.slot(current).state.set(SlotState::Started);
         record.progressed();
-        let context = live_slot.context.get();
-        if SEQUENCING.phy_operation.get() == 3 && dispatch_phy_command_2() == 4 {
-            SEQUENCING.phy_operation.set(4);
+        let context = mac.context(live_slot.context);
+        let operation = &crate::phy::state().operation;
+        if operation.get() == crate::phy::PhyOperation::Started
+            && dispatch_phy_command_2() == crate::phy::PhyRetainedState::Programmed
+        {
+            operation.set(crate::phy::PhyOperation::TxProgrammed);
         }
 
-        if record.state.get() == 1
+        if record.state.get() == PipeState::Armed
             && record.slot(current).prefix.get().is_none()
             && context.frame_control.get() & 0x0f != 4
-            && context.flags.get() & 1 == 0
+            && !context.flags.get().header_duration
         {
             let rate = context.duration_slot.get();
             if usize::from(rate) >= packet_ram::DURATION_WORD_COUNT {
@@ -652,9 +654,10 @@ pub(crate) fn service_pipe_tx_start(pipe: u8) {
                 crate::halt_always!();
             };
             write_u16(header.sequence_control() as usize, duration);
-            context.flags.set(context.flags.get() | 1);
-            SEQUENCING.sequence_pending.set(true);
-            SEQUENCING.sequence_slot.set(rate);
+            let mut flags = context.flags.get();
+            flags.header_duration = true;
+            context.flags.set(flags);
+            mac.pending_sequence.set(Some(rate));
         }
 
         // Descriptor word 2 bit 27 marks a frame whose successor starts on its
@@ -684,22 +687,10 @@ pub(crate) fn trace_mac_event(raw: u32) {
 /// # Safety
 /// MAC scheduler state must be mapped.
 #[cfg(target_arch = "arm")]
-pub(crate) fn service_mac_irq_count_status(event_type: u8) {
+pub(crate) fn service_mac_irq_count_status(mac: &MacTx, event_type: u8) {
     if event_type != 0x19 {
         return;
     }
-    SEQUENCING.sequence_pending.set(true);
-    SEQUENCING
-        .sequence_slot
-        .set(crate::mac::low_mac().pas(0_usize).path_selector.get());
-}
-
-/// `pac_phy_stop_op`: enter command 7. The vendor arms the operation timer
-/// and cancels it immediately, which leaves no trace.
-///
-/// # Safety
-/// PHY command and scheduler-timer state must be exclusively owned.
-#[cfg(target_arch = "arm")]
-pub fn stop_phy_operation_7() {
-    SEQUENCING.phy_operation.set(1);
+    mac.pending_sequence
+        .set(Some(crate::mac::low_mac().pas(0_usize).path_selector.get()));
 }

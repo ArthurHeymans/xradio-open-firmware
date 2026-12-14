@@ -357,10 +357,10 @@ fn route<T>(
 #[cfg(target_arch = "arm")]
 pub fn program_pipe(slot: usize, interface: u8, peer: [u8; 6], tid: u8, ssn: u16) {
     use crate::platform::mac_register;
-    let write = |offset: usize, value: u32| unsafe {
-        (mac_register(offset) as *mut u32).write_volatile(value)
+    let write = |offset: usize, value: u32| {
+        crate::mmio::MAC.write32(mac_register(offset), value);
     };
-    let read = |offset: usize| unsafe { (mac_register(offset) as *const u32).read_volatile() };
+    let read = |offset: usize| crate::mmio::MAC.read32(mac_register(offset));
     write(
         0x60 + slot * 0xc,
         u32::from_le_bytes([peer[0], peer[1], peer[2], peer[3]]),
@@ -390,8 +390,8 @@ pub fn program_pipe(slot: usize, interface: u8, peer: [u8; 6], tid: u8, ssn: u16
 #[cfg(target_arch = "arm")]
 pub fn clear_pipe(slot: usize) {
     use crate::platform::mac_register;
-    let write = |offset: usize, value: u32| unsafe {
-        (mac_register(offset) as *mut u32).write_volatile(value)
+    let write = |offset: usize, value: u32| {
+        crate::mmio::MAC.write32(mac_register(offset), value);
     };
     write(0x1200 + slot * 0x20, 0);
     write(0x60 + slot * 0xc, 0xffff_ffff);

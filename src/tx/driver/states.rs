@@ -209,7 +209,7 @@ fn evaluate(
             return (Claim::None, None);
         }
     };
-    (claim, tx::block_ack_stream(retained.context()))
+    (claim, retained.block_ack_stream())
 }
 
 /// The context indices in `mask`, lowest first.

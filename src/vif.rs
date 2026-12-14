@@ -19,14 +19,6 @@ impl Interface {
     }
 
     #[cfg(target_arch = "arm")]
-    const fn other(self) -> Self {
-        match self {
-            Self::Zero => Self::One,
-            Self::One => Self::Zero,
-        }
-    }
-
-    #[cfg(target_arch = "arm")]
     fn record(self) -> &'static Vif {
         &VIFS.records[self as usize]
     }
@@ -211,16 +203,144 @@ impl Vif {
     }
 }
 
+/// Where the radio is in its lifetime. One value owns the radio; per-interface
+/// records and the scan plan hold only the data for that state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RadioMode {
+    Idle,
+    Scanning { if_id: u8, resume: ScanResume },
+    JoinedSta { interface: Interface },
+    AccessPoint { interface: Interface },
+    Dozing { interface: Interface },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanResume {
+    Idle,
+    JoinedSta(Interface),
+    AccessPoint(Interface),
+}
+
+impl RadioMode {
+    pub const fn is_scanning(self) -> bool {
+        matches!(self, Self::Scanning { .. })
+    }
+
+    pub const fn is_dozing(self) -> bool {
+        matches!(self, Self::Dozing { .. })
+    }
+
+    pub const fn scanning_interface(self) -> Option<u8> {
+        match self {
+            Self::Scanning { if_id, .. } => Some(if_id),
+            _ => None,
+        }
+    }
+
+    pub const fn active_interface(self) -> Option<Interface> {
+        match self {
+            Self::Idle => None,
+            Self::Scanning {
+                resume: ScanResume::Idle,
+                ..
+            } => None,
+            Self::Scanning {
+                resume: ScanResume::JoinedSta(interface) | ScanResume::AccessPoint(interface),
+                ..
+            }
+            | Self::JoinedSta { interface }
+            | Self::AccessPoint { interface }
+            | Self::Dozing { interface } => Some(interface),
+        }
+    }
+}
+
 pub(crate) struct Vifs {
     records: [Vif; VIF_COUNT],
-    /// Interface that owns the radio, if any.
-    radio_owner: Cell<Option<u8>>,
+    mode: Cell<RadioMode>,
 }
 
 static VIFS: Global<Vifs> = Global::new(Vifs {
     records: [const { Vif::new() }; VIF_COUNT],
-    radio_owner: Cell::new(None),
+    mode: Cell::new(RadioMode::Idle),
 });
+
+pub fn mode() -> RadioMode {
+    VIFS.mode.get()
+}
+
+pub fn is_scanning() -> bool {
+    mode().is_scanning()
+}
+
+pub fn scanning_interface() -> Option<u8> {
+    mode().scanning_interface()
+}
+
+pub fn is_dozing() -> bool {
+    mode().is_dozing()
+}
+
+pub fn begin_scan(if_id: u8) -> bool {
+    let resume = match mode() {
+        RadioMode::Idle => ScanResume::Idle,
+        RadioMode::JoinedSta { interface } => ScanResume::JoinedSta(interface),
+        RadioMode::AccessPoint { interface } => ScanResume::AccessPoint(interface),
+        _ => return false,
+    };
+    VIFS.mode.set(RadioMode::Scanning { if_id, resume });
+    true
+}
+
+pub fn finish_scan() -> bool {
+    let RadioMode::Scanning { resume, .. } = mode() else {
+        return false;
+    };
+    VIFS.mode.set(match resume {
+        ScanResume::Idle => RadioMode::Idle,
+        ScanResume::JoinedSta(interface) => RadioMode::JoinedSta { interface },
+        ScanResume::AccessPoint(interface) => RadioMode::AccessPoint { interface },
+    });
+    true
+}
+
+pub fn begin_doze() -> bool {
+    let RadioMode::JoinedSta { interface } = mode() else {
+        return false;
+    };
+    VIFS.mode.set(RadioMode::Dozing { interface });
+    true
+}
+
+pub fn end_doze() -> bool {
+    let RadioMode::Dozing { interface } = mode() else {
+        return false;
+    };
+    VIFS.mode.set(RadioMode::JoinedSta { interface });
+    true
+}
+
+fn acquire_radio(mode: &Cell<RadioMode>, interface: Interface, role: Role) -> bool {
+    let next = match role {
+        Role::Station => RadioMode::JoinedSta { interface },
+        Role::AccessPoint => RadioMode::AccessPoint { interface },
+    };
+    match mode.get() {
+        RadioMode::Idle => {
+            mode.set(next);
+            true
+        }
+        RadioMode::JoinedSta { interface: owner }
+        | RadioMode::AccessPoint { interface: owner }
+        | RadioMode::Dozing { interface: owner }
+            if owner == interface =>
+        {
+            mode.set(next);
+            true
+        }
+        _ => false,
+    }
+}
 
 /// Interface `interface`, or `None` beyond the three records.
 pub(crate) fn vif(interface: u8) -> Option<&'static Vif> {
@@ -236,12 +356,11 @@ pub fn any_active() -> bool {
 }
 
 pub fn active_interface() -> Option<u8> {
-    (0..2).find(|&interface| is_active(interface))
+    mode().active_interface().map(Interface::index)
 }
 
 pub fn is_active(interface: u8) -> bool {
-    is_operating_interface(interface)
-        && vif(interface).is_some_and(|vif| vif.phase.get().is_operating())
+    is_operating_interface(interface) && active_interface() == Some(interface)
 }
 
 pub(crate) fn internal_link(interface: u8) -> Option<u16> {
@@ -431,17 +550,6 @@ fn prepare_record(vif: &Vif, parameters: &RecordParameters, own_mac: [u8; 6], ba
     vif.internal_link.set(9);
 }
 
-/// Take the radio for `interface`; fails while another interface owns it.
-fn acquire_radio(vifs: &Vifs, interface: u8) -> bool {
-    match vifs.radio_owner.get() {
-        Some(owner) if owner != interface => false,
-        _ => {
-            vifs.radio_owner.set(Some(interface));
-            true
-        }
-    }
-}
-
 fn publish_sta(vif: &Vif, role: Role) {
     vif.recompute_effective_links();
     vif.phase.set(VifPhase::Operating(role));
@@ -456,13 +564,16 @@ fn deactivate_record(vif: &Vif) {
 }
 
 #[cfg(target_arch = "arm")]
-pub fn join_gate(interface: Interface, channel: u16) -> Result<(), JoinStateError> {
-    let other = interface.other().record();
-    if other.phase.get().is_operating() && other.channel.get() != channel {
-        Err(JoinStateError::ChannelConflict)
-    } else {
-        Ok(())
+pub fn join_gate(interface: Interface, _channel: u16) -> Result<(), JoinStateError> {
+    if is_scanning() {
+        return Err(JoinStateError::Busy);
     }
+    if let Some(owner) = mode().active_interface()
+        && owner != interface
+    {
+        return Err(JoinStateError::ChannelConflict);
+    }
+    Ok(())
 }
 
 /// Retain the minimal vendor STA-BSS state after channel programming. Activity
@@ -521,6 +632,9 @@ fn activate(
     // Preliminary preparation is deliberately non-final. A busy radio owner
     // may leave these defaults, but cannot publish an operating VIF, effective
     // links, or activity state.
+    if !acquire_radio(&VIFS.mode, interface, parameters.role) {
+        return Err(JoinStateError::Busy);
+    }
     let record = interface.record();
     prepare_record(record, parameters, own_mac, basic_rates);
     publish_join_pas(
@@ -530,21 +644,49 @@ fn activate(
         basic_rates,
         &own_mac,
     );
-    if !acquire_radio(&VIFS, interface.index()) {
-        return Err(JoinStateError::Busy);
-    }
     publish_sta(record, parameters.role);
-    crate::phy::state().retained_state.set(3);
+    crate::phy::state()
+        .retained_state
+        .set(crate::phy::PhyRetainedState::Idle);
     Ok(())
+}
+
+/// Mode transition when `interface` is torn down: clears ownership of
+/// `interface` while preserving an active scan's `Scanning` phase.
+const fn teardown_mode(current: RadioMode, interface: Interface) -> RadioMode {
+    match current {
+        RadioMode::JoinedSta { interface: owner }
+        | RadioMode::AccessPoint { interface: owner }
+        | RadioMode::Dozing { interface: owner }
+            if matches!(
+                (owner, interface),
+                (Interface::Zero, Interface::Zero) | (Interface::One, Interface::One)
+            ) =>
+        {
+            RadioMode::Idle
+        }
+        RadioMode::Scanning {
+            if_id,
+            resume: ScanResume::JoinedSta(owner) | ScanResume::AccessPoint(owner),
+        } if matches!(
+            (owner, interface),
+            (Interface::Zero, Interface::Zero) | (Interface::One, Interface::One)
+        ) =>
+        {
+            RadioMode::Scanning {
+                if_id,
+                resume: ScanResume::Idle,
+            }
+        }
+        other => other,
+    }
 }
 
 /// Inactive publication used by RESET and failed JOIN rollback.
 #[cfg(target_arch = "arm")]
 pub fn teardown(interface: Interface) {
     deactivate_record(interface.record());
-    if VIFS.radio_owner.get() == Some(interface.index()) {
-        VIFS.radio_owner.set(None);
-    }
+    VIFS.mode.set(teardown_mode(mode(), interface));
     publish_teardown_pas(crate::mac::low_mac(), interface.index());
 }
 
@@ -567,13 +709,36 @@ mod tests {
 
     #[test]
     fn radio_ownership_is_exclusive_until_teardown() {
-        let vifs = Vifs {
-            records: [const { Vif::new() }; VIF_COUNT],
-            radio_owner: Cell::new(None),
+        let mode = Cell::new(RadioMode::Idle);
+        assert!(acquire_radio(&mode, Interface::Zero, Role::Station));
+        assert!(acquire_radio(&mode, Interface::Zero, Role::AccessPoint));
+        assert!(!acquire_radio(&mode, Interface::One, Role::Station));
+        assert!(matches!(
+            mode.get(),
+            RadioMode::AccessPoint {
+                interface: Interface::Zero
+            }
+        ));
+    }
+
+    #[test]
+    fn teardown_during_scan_preserves_scanning_and_clears_resume() {
+        let scanning = RadioMode::Scanning {
+            if_id: 0,
+            resume: ScanResume::JoinedSta(Interface::Zero),
         };
-        assert!(acquire_radio(&vifs, 0));
-        assert!(acquire_radio(&vifs, 0));
-        assert!(!acquire_radio(&vifs, 1));
+        let after = teardown_mode(scanning, Interface::Zero);
+        assert_eq!(
+            after,
+            RadioMode::Scanning {
+                if_id: 0,
+                resume: ScanResume::Idle,
+            }
+        );
+        assert_eq!(after.scanning_interface(), Some(0));
+        assert_eq!(after.active_interface(), None);
+        // Tearing down another interface leaves the resume target untouched.
+        assert_eq!(teardown_mode(scanning, Interface::One), scanning);
     }
 
     #[test]

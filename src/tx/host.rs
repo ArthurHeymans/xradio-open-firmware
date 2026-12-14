@@ -6,17 +6,16 @@
 //! link), PAS-queued (FIFO in the PAS ring, counted as active), reserved on a
 //! pipe slot and finally scheduled on the MAC.
 
-use crate::global::Global;
 use core::cell::Cell;
 
-use super::ContextId;
 #[cfg(target_arch = "arm")]
 use super::hw::{read_u8, read_u16, write_u8, write_u16, write_u32};
 #[cfg(target_arch = "arm")]
 use super::{
-    ACCESS_CATEGORY_TO_QUEUE, CLASS_HOST, NO_AGGREGATE, Protection, QUEUE_TO_ACCESS_CATEGORY,
-    STATUS_PENDING, SlotImage, contexts, emit_protection_descriptor, pipes,
+    ACCESS_CATEGORY_TO_QUEUE, CLASS_HOST, NO_AGGREGATE, PipeState, Protection,
+    QUEUE_TO_ACCESS_CATEGORY, STATUS_PENDING, SlotImage, emit_protection_descriptor,
 };
+use super::{ContextId, TxFlags};
 #[cfg(target_arch = "arm")]
 use crate::packet_ram;
 
@@ -29,8 +28,11 @@ pub(crate) struct HostConfirmationFields {
 
 /// The fields a class-0 confirmation reports.
 #[cfg(target_arch = "arm")]
-pub(crate) fn confirmation_fields(id: ContextId) -> HostConfirmationFields {
-    let context = id.get();
+pub(crate) fn confirmation_fields(
+    engine: &super::TxEngine,
+    id: ContextId,
+) -> HostConfirmationFields {
+    let context = engine.mac.context(id);
     HostConfirmationFields {
         tx_rate: context.tx_rate.get(),
         flags: context.completion_flags.get(),
@@ -74,6 +76,7 @@ pub struct RetainedHostTx {
     release: crate::hif::RequestReleaseToken,
     packet_id: u32,
     phase: HostTxPhase,
+    block_ack: Option<(u8, u16)>,
 }
 
 #[cfg(target_arch = "arm")]
@@ -84,6 +87,11 @@ impl RetainedHostTx {
 
     pub const fn packet_id(&self) -> u32 {
         self.packet_id
+    }
+
+    pub(crate) fn block_ack_stream(&self) -> Option<(usize, u16)> {
+        self.block_ack
+            .map(|(stream, sequence)| (usize::from(stream), sequence))
     }
 
     /// An aggregate publication took the frame to the MAC.
@@ -105,34 +113,37 @@ impl RetainedHostTx {
     }
 
     /// Undo admission before the frame was queued anywhere.
-    pub fn abort(self) -> crate::hif::RequestReleaseToken {
-        contexts().free(self.context);
+    pub fn abort(self, engine: &super::TxEngine) -> crate::hif::RequestReleaseToken {
+        engine.mac.contexts.free(self.context);
         self.release
     }
 
     /// Cancel a context that is not yet on hardware.
-    pub fn cancel_before_pas(self) -> Result<crate::hif::RequestReleaseToken, CancelError> {
+    pub fn cancel_before_pas(
+        self,
+        engine: &super::TxEngine,
+    ) -> Result<crate::hif::RequestReleaseToken, CancelError> {
         match self.phase {
             HostTxPhase::Submitted
             | HostTxPhase::Classified
             | HostTxPhase::PostCryptoQueued
             | HostTxPhase::PendingEligible => {}
             HostTxPhase::PasQueued => {
-                PAS_RING.remove(self.context)?;
-                release_pas_accounting();
+                engine.mac.pas.remove(self.context)?;
+                release_pas_accounting(&engine.mac.contexts);
             }
             HostTxPhase::SchedulerReserved | HostTxPhase::Scheduled | HostTxPhase::Completing => {
                 return Err(CancelError::HardwareOwned);
             }
         }
-        contexts().free(self.context);
+        engine.mac.contexts.free(self.context);
         Ok(self.release)
     }
 
     /// Return the context after completion and hand the HIF request token to
     /// the confirmation handoff.
-    pub fn finish(self) -> crate::hif::RequestReleaseToken {
-        contexts().free(self.context);
+    pub fn finish(self, engine: &super::TxEngine) -> crate::hif::RequestReleaseToken {
+        engine.mac.contexts.free(self.context);
         self.release
     }
 }
@@ -171,7 +182,7 @@ pub struct HeaderClassification {
     pub payload_length: u16,
     pub qos_control: u16,
     pub tid: u8,
-    pub flags: u32,
+    pub flags: TxFlags,
     pub assign_sequence: bool,
 }
 
@@ -180,7 +191,7 @@ pub struct HeaderClassification {
 /// sequence-assignment decisions without touching VIF counters or hardware.
 pub fn classify_header(
     frame: &[u8],
-    initial_flags: u32,
+    initial_flags: TxFlags,
 ) -> Result<HeaderClassification, HeaderClassificationError> {
     if frame.len() < 2 || frame.len() > u16::MAX as usize {
         return Err(HeaderClassificationError::Truncated);
@@ -215,7 +226,10 @@ pub fn classify_header(
             // BAR with the no-response class (0x0200) left it uncompleted and the
             // host's TID queue stalled behind it (measured: 261 datagrams in 313
             // seconds against roughly 31,000 in 30).
-            flags: initial_flags | 0x1000 | 0x4000,
+            flags: TxFlags {
+                expects_block_ack: true,
+                ..initial_flags
+            },
             assign_sequence: false,
         });
     }
@@ -228,9 +242,10 @@ pub fn classify_header(
         return Err(HeaderClassificationError::Truncated);
     }
 
-    let mut flags = initial_flags | 0x1000;
+    let mut flags = initial_flags;
     if frame[4] & 1 != 0 {
-        flags |= 0x300;
+        flags.multicast = true;
+        flags.no_response = true;
     }
 
     let qos = frame_control & 0x008f == 0x0088;
@@ -245,20 +260,18 @@ pub fn classify_header(
         }
         qos_control = u16::from_le_bytes([frame[qos_offset], frame[qos_offset + 1]]);
         tid = (qos_control & 0x0f) as u8;
-        flags |= 0x0040_0000;
         if frame[4] & 1 == 0 {
-            flags |= 1;
+            flags.header_duration = true;
             // Vendor assigns a sequence number for ordinary QoS data unless
             // subtype bit 6 selects the exceptional shape.
             if frame_control & 0x0040 == 0 {
-                flags |= 0x2000_0000;
                 assign_sequence = true;
             }
         }
-        let ack_policy = u32::from((qos_control & 0x7f) >> 5);
-        flags = (flags & 0xffcf_ffff) | (ack_policy << 20);
+        let ack_policy = ((qos_control & 0x7f) >> 5) as u8;
+        flags.ack_policy = ack_policy;
         if ack_policy == 1 || ack_policy == 3 {
-            flags |= 0x200;
+            flags.no_response = true;
         }
         header_length += if frame_control & 0x8000 != 0 { 6 } else { 2 };
     }
@@ -279,8 +292,6 @@ pub fn classify_header(
 
 /// Next 802.11 sequence control word per internal link and TID.
 pub(crate) struct SequenceCounters([[core::cell::Cell<u16>; 16]; 10]);
-
-static SEQUENCE_COUNTERS: Global<SequenceCounters> = Global::new(SequenceCounters::new());
 
 impl SequenceCounters {
     pub(crate) const fn new() -> Self {
@@ -325,25 +336,29 @@ fn sequence_row(interface: u8, link: u8) -> u16 {
 /// Sequence number the next QoS data frame of `tid` to the peer on `link`
 /// gets.
 #[cfg(target_arch = "arm")]
-pub fn next_sequence(interface: u8, link: u8, tid: u8) -> u16 {
-    SEQUENCE_COUNTERS.peek(sequence_row(interface, link), tid) >> 4
+pub fn next_sequence(engine: &super::TxEngine, interface: u8, link: u8, tid: u8) -> u16 {
+    engine
+        .mac
+        .sequences
+        .peek(sequence_row(interface, link), tid)
+        >> 4
 }
 
 /// Assign the per-peer/TID sequence number to a QoS data frame: a receiver
 /// keeps its BlockAck window per transmitter, so frames to another station
 /// must not leave holes.
 #[cfg(target_arch = "arm")]
-fn assign_sequence_number(id: ContextId, frame_address: u32, tid: u8) {
-    let context = id.get();
+fn assign_sequence_number(mac: &super::MacTx, id: ContextId, frame_address: u32, tid: u8) {
+    let context = mac.context(id);
     let row = sequence_row(context.interface.get(), context.host_link.get());
-    let sequence = SEQUENCE_COUNTERS.next(row, tid);
+    let sequence = mac.sequences.next(row, tid);
     write_u16(frame_address.wrapping_add(0x16) as usize, sequence);
 }
 
 /// The link of the peer a frame's TX BlockAck session is with: a station's
 /// AP (0) or the access point's station the frame is for.
-pub fn block_ack_link(id: ContextId) -> Option<u8> {
-    let context = id.get();
+pub fn block_ack_link(engine: &super::TxEngine, id: ContextId) -> Option<u8> {
+    let context = engine.mac.context(id);
     let link = context.host_link.get();
     crate::vif::link_peer(context.interface.get(), link).map(|_| link)
 }
@@ -357,8 +372,10 @@ pub const fn stream(link: u8, tid: u8) -> usize {
 }
 
 /// A QoS data frame's stream and sequence number, when its link has a peer.
-pub(crate) fn block_ack_stream(id: ContextId) -> Option<(usize, u16)> {
-    id.get()
+pub(crate) fn block_ack_stream(engine: &super::TxEngine, id: ContextId) -> Option<(usize, u16)> {
+    engine
+        .mac
+        .context(id)
         .block_ack
         .get()
         .map(|(stream, sequence)| (usize::from(stream), sequence))
@@ -368,11 +385,14 @@ pub(crate) fn block_ack_stream(id: ContextId) -> Option<(usize, u16)> {
 /// sequence number in the retained HIF frame. Returns the TID of a QoS data
 /// frame. Encryption follows ([`start_encryption`]), in admission order.
 #[cfg(target_arch = "arm")]
-pub fn classify(retained: &mut RetainedHostTx) -> Result<Option<u8>, HostPrepareError> {
+pub fn classify(
+    engine: &super::TxEngine,
+    retained: &mut RetainedHostTx,
+) -> Result<Option<u8>, HostPrepareError> {
     if retained.phase != HostTxPhase::Submitted {
         return Err(HostPrepareError::WrongPhase);
     }
-    let context = retained.context.get();
+    let context = engine.mac.context(retained.context);
     let frame_address = context.frame.get();
     let mut frame_length = context.frame_length.get();
     // A 20-octet control MPDU is not transmitted by the MAC, while the same frame at
@@ -403,12 +423,18 @@ pub fn classify(retained: &mut RetainedHostTx) -> Result<Option<u8>, HostPrepare
         classify_header(frame, context.flags.get()).map_err(HostPrepareError::Header)?;
 
     if classification.assign_sequence {
-        assign_sequence_number(retained.context, frame_address, classification.tid);
+        assign_sequence_number(
+            &engine.mac,
+            retained.context,
+            frame_address,
+            classification.tid,
+        );
     }
-    let block_ack = block_ack_link(retained.context).zip(qos_sequence(retained.context));
-    context
-        .block_ack
-        .set(block_ack.map(|(link, (tid, sequence))| (stream(link, tid) as u8, sequence)));
+    let block_ack = block_ack_link(engine, retained.context)
+        .zip(qos_sequence(&engine.mac.contexts, retained.context))
+        .map(|(link, (tid, sequence))| (stream(link, tid) as u8, sequence));
+    context.block_ack.set(block_ack);
+    retained.block_ack = block_ack;
     let interface = context.interface.get();
     context.frame_control.set(classification.frame_control);
     context.flags.set(classification.flags);
@@ -423,13 +449,14 @@ pub fn classify(retained: &mut RetainedHostTx) -> Result<Option<u8>, HostPrepare
 /// Start encrypting a classified frame in place.
 #[cfg(target_arch = "arm")]
 pub fn start_encryption(
+    engine: &super::TxEngine,
     retained: &mut RetainedHostTx,
     crypto: &mut crate::crypto::Crypto,
 ) -> Result<crate::crypto::Started, HostPrepareError> {
     if retained.phase != HostTxPhase::Classified {
         return Err(HostPrepareError::WrongPhase);
     }
-    let context = retained.context.get();
+    let context = engine.mac.context(retained.context);
     // SAFETY: the retained context owns its packet-RAM frame buffer until
     // completion. The host TX driver keeps the job with the context and
     // touches neither the frame nor the context's release until `poll` or
@@ -448,8 +475,11 @@ pub fn start_encryption(
 /// Airtime calculation runs once in `release_pending_to_pas` when the frame
 /// enters the PAS ring against live link rate configuration.
 #[cfg(target_arch = "arm")]
-pub fn finish_preparation(retained: &mut RetainedHostTx) -> Result<(), HostPrepareError> {
-    let context = retained.context.get();
+pub fn finish_preparation(
+    engine: &super::TxEngine,
+    retained: &mut RetainedHostTx,
+) -> Result<(), HostPrepareError> {
+    let context = engine.mac.context(retained.context);
     if usize::from(context.interface.get()) > 2 {
         return Err(HostPrepareError::Timing(
             crate::tx::ProbeBuildError::InvalidInterface,
@@ -463,8 +493,8 @@ pub fn finish_preparation(retained: &mut RetainedHostTx) -> Result<(), HostPrepa
 
 /// Sequence number and TID of a retained unicast QoS data frame, read from its header.
 #[cfg(target_arch = "arm")]
-pub(crate) fn qos_sequence(id: ContextId) -> Option<(u8, u16)> {
-    let context = id.get();
+pub(crate) fn qos_sequence(contexts: &super::Contexts, id: ContextId) -> Option<(u8, u16)> {
+    let context = contexts.get(id);
     let frame = context.frame.get() as usize;
     let frame_length = usize::from(context.frame_length.get());
     let frame_control = read_u16(frame);
@@ -491,11 +521,14 @@ pub(crate) fn qos_sequence(id: ContextId) -> Option<(u8, u16)> {
 /// # Safety
 /// The context must be classified and encrypted.
 #[cfg(target_arch = "arm")]
-pub fn enqueue_post_crypto(retained: &mut RetainedHostTx) -> Result<(), PostCryptoError> {
+pub fn enqueue_post_crypto(
+    engine: &super::TxEngine,
+    retained: &mut RetainedHostTx,
+) -> Result<(), PostCryptoError> {
     if retained.phase != HostTxPhase::Classified {
         return Err(PostCryptoError::WrongPhase);
     }
-    let context = retained.context.get();
+    let context = engine.mac.context(retained.context);
     let status = context.terminal_status.get();
     if status < STATUS_PENDING {
         return Err(PostCryptoError::ExistingStatus(status));
@@ -529,26 +562,18 @@ const PAS_RING_SIZE: usize = 64;
 
 /// FIFO of frames released to PAS scheduling. Reservation takes entries out
 /// of the middle and leaves holes; compaction runs lazily when the ring fills.
-struct PasRing {
+pub(crate) struct PasRing {
     head: Cell<u8>,
     tail: Cell<u8>,
     entries: [Cell<Option<ContextId>>; PAS_RING_SIZE],
 }
-
-#[cfg(target_arch = "arm")]
-static PAS_RING: Global<PasRing> = Global::new(PasRing {
-    head: Cell::new(0),
-    tail: Cell::new(0),
-    entries: [const { Cell::new(None) }; PAS_RING_SIZE],
-});
 
 const fn next_index(index: u8) -> u8 {
     index.wrapping_add(1) & (PAS_RING_SIZE as u8 - 1)
 }
 
 impl PasRing {
-    #[cfg(test)]
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             head: Cell::new(0),
             tail: Cell::new(0),
@@ -648,8 +673,7 @@ impl PasRing {
 }
 
 #[cfg(target_arch = "arm")]
-fn claim_pas_accounting() -> bool {
-    let contexts = contexts();
+fn claim_pas_accounting(contexts: &super::Contexts) -> bool {
     let active = contexts.active_pas.get();
     if active == 0 && !crate::phy::advance_awake_station_tx() {
         return false;
@@ -659,22 +683,24 @@ fn claim_pas_accounting() -> bool {
 }
 
 #[cfg(target_arch = "arm")]
-fn release_pas_accounting() {
-    let contexts = contexts();
+fn release_pas_accounting(contexts: &super::Contexts) {
     contexts
         .active_pas
         .set(contexts.active_pas.get().wrapping_sub(1));
 }
 
 #[cfg(target_arch = "arm")]
-fn release_pending_to_pas(retained: &mut RetainedHostTx) -> Result<(), PendingServiceError> {
-    crate::tx::prepare_single_frame_pas_timing(retained.context.get())
+fn release_pending_to_pas(
+    mac: &super::MacTx,
+    retained: &mut RetainedHostTx,
+) -> Result<(), PendingServiceError> {
+    crate::tx::prepare_single_frame_pas_timing(mac.context(retained.context))
         .map_err(PendingServiceError::Timing)?;
-    if !claim_pas_accounting() {
+    if !claim_pas_accounting(&mac.contexts) {
         return Err(PendingServiceError::PhyState);
     }
-    if let Err(error) = PAS_RING.push(retained.context) {
-        release_pas_accounting();
+    if let Err(error) = mac.pas.push(retained.context) {
+        release_pas_accounting(&mac.contexts);
         return Err(error);
     }
     retained.phase = HostTxPhase::PasQueued;
@@ -685,15 +711,16 @@ fn release_pending_to_pas(retained: &mut RetainedHostTx) -> Result<(), PendingSe
 /// or release it to PAS scheduling.
 #[cfg(target_arch = "arm")]
 pub fn service_pending(
+    engine: &super::TxEngine,
     retained: &mut RetainedHostTx,
 ) -> Result<PendingServiceReport, PendingServiceError> {
     if retained.phase == HostTxPhase::PendingEligible {
         // A frame the PAS cannot take is retried, but not past its lifetime,
         // and not at all when it cannot be timed: it would never confirm.
-        return match release_pending_to_pas(retained) {
+        return match release_pending_to_pas(&engine.mac, retained) {
             Ok(()) => Ok(PendingServiceReport::PasQueued),
             Err(PendingServiceError::Timing(_)) => Ok(PendingServiceReport::Complete(10)),
-            Err(_) if submission_expired(retained.context) => {
+            Err(_) if submission_expired(engine, retained.context) => {
                 Ok(PendingServiceReport::Complete(10))
             }
             Err(error) => Err(error),
@@ -703,7 +730,7 @@ pub fn service_pending(
         return Err(PendingServiceError::WrongPhase);
     }
 
-    let context = retained.context.get();
+    let context = engine.mac.context(retained.context);
     let interface = context.interface.get();
     let link_bit = 1_u16.wrapping_shl(u32::from(context.host_link.get()));
     let now = crate::platform::timer_now();
@@ -744,7 +771,7 @@ pub fn service_pending(
         }
         PendingTaskDecision::ReleaseToPas => {
             retained.phase = HostTxPhase::PendingEligible;
-            release_pending_to_pas(retained)?;
+            release_pending_to_pas(&engine.mac, retained)?;
             Ok(PendingServiceReport::PasQueued)
         }
     }
@@ -792,8 +819,8 @@ pub enum SchedulerReserveError {
 
 /// The pipe a queued frame's access category maps to.
 #[cfg(target_arch = "arm")]
-pub fn scheduled_pipe(retained: &RetainedHostTx) -> u8 {
-    let access_category = retained.context.get().access_category.get();
+pub fn scheduled_pipe(engine: &super::TxEngine, retained: &RetainedHostTx) -> u8 {
+    let access_category = engine.mac.context(retained.context).access_category.get();
     ACCESS_CATEGORY_TO_QUEUE
         .get(usize::from(access_category))
         .copied()
@@ -802,12 +829,15 @@ pub fn scheduled_pipe(retained: &RetainedHostTx) -> u8 {
 
 /// Remove an unscheduled PAS frame for rejection/expiry confirmation.
 #[cfg(target_arch = "arm")]
-pub fn reject_unscheduled_pas(retained: &mut RetainedHostTx) -> Result<(), CancelError> {
+pub fn reject_unscheduled_pas(
+    engine: &super::TxEngine,
+    retained: &mut RetainedHostTx,
+) -> Result<(), CancelError> {
     if retained.phase != HostTxPhase::PasQueued {
         return Err(CancelError::HardwareOwned);
     }
-    PAS_RING.remove(retained.context)?;
-    release_pas_accounting();
+    engine.mac.pas.remove(retained.context)?;
+    release_pas_accounting(&engine.mac.contexts);
     retained.phase = HostTxPhase::PendingEligible;
     Ok(())
 }
@@ -820,7 +850,7 @@ pub struct HostSchedulerReservation {
     context: ContextId,
     pipe: u8,
     slot: u8,
-    original_flags: u32,
+    original_flags: TxFlags,
     original_slot: SlotImage,
     original_prefix: Option<(u8, SlotImage)>,
 }
@@ -873,20 +903,26 @@ impl HostSchedulerReservation {
     }
 
     /// Restore software ownership before any pipe producer or hardware trigger.
-    pub fn cancel(self, retained: &mut RetainedHostTx) -> bool {
+    pub fn cancel(self, engine: &super::TxEngine, retained: &mut RetainedHostTx) -> bool {
         if retained.context != self.context || retained.phase != HostTxPhase::SchedulerReserved {
             return false;
         }
-        self.context.get().flags.set(self.original_flags);
-        pipes()
+        engine
+            .mac
+            .context(self.context)
+            .flags
+            .set(self.original_flags);
+        engine
+            .mac
+            .pipes
             .pipe(self.pipe)
             .slot(self.slot)
             .restore(self.original_slot);
         if let Some((slot, image)) = self.original_prefix {
-            pipes().pipe(self.pipe).slot(slot).restore(image);
+            engine.mac.pipes.pipe(self.pipe).slot(slot).restore(image);
         }
-        if !PAS_RING.push_front(self.context) {
-            release_pas_accounting();
+        if !engine.mac.pas.push_front(self.context) {
+            release_pas_accounting(&engine.mac.contexts);
             retained.phase = HostTxPhase::PendingEligible;
             return false;
         }
@@ -899,20 +935,23 @@ impl HostSchedulerReservation {
 /// so it goes out before newer frames: the recipient only accepts frames
 /// within its window of the oldest one it is missing.
 #[cfg(target_arch = "arm")]
-pub(crate) fn requeue_at_pas_head(id: ContextId) -> bool {
-    let context = id.get();
+pub(crate) fn requeue_at_pas_head(mac: &super::MacTx, id: ContextId) -> bool {
+    let context = mac.context(id);
     // Undo the aggregate's changes; the retry bit marks the retransmission.
-    context
-        .flags
-        .set((context.flags.get() & !(0x20 | 1 << 26)) | 0x10);
+    let mut flags = context.flags.get();
+    flags.aggregate = false;
+    flags.retried = true;
+    context.flags.set(flags);
     context
         .try_count
         .set(context.try_count.get().wrapping_add(1));
-    if crate::tx::prepare_single_frame_pas_timing(context).is_err() || !claim_pas_accounting() {
+    if crate::tx::prepare_single_frame_pas_timing(context).is_err()
+        || !claim_pas_accounting(&mac.contexts)
+    {
         return false;
     }
-    if !PAS_RING.push_front(id) {
-        release_pas_accounting();
+    if !mac.pas.push_front(id) {
+        release_pas_accounting(&mac.contexts);
         return false;
     }
     true
@@ -920,36 +959,33 @@ pub(crate) fn requeue_at_pas_head(id: ContextId) -> bool {
 
 /// A queued frame whose submission is too old to publish.
 #[cfg(target_arch = "arm")]
-pub fn submission_expired(id: ContextId) -> bool {
-    pas_submission_expired(id.get().submit_timer.get(), crate::platform::timer_now())
+pub fn submission_expired(engine: &super::TxEngine, id: ContextId) -> bool {
+    pas_submission_expired(
+        engine.mac.context(id).submit_timer.get(),
+        crate::platform::timer_now(),
+    )
 }
 
 /// Take a queued frame off the PAS ring; returns what `restore_to_pas` needs.
 #[cfg(target_arch = "arm")]
-pub(crate) fn take_from_pas(id: ContextId) -> Option<(u8, u8)> {
-    let position = PAS_RING.position(id)?;
-    Some((position, PAS_RING.take(position)))
+pub(crate) fn take_from_pas(mac: &super::MacTx, id: ContextId) -> Option<(u8, u8)> {
+    let position = mac.pas.position(id)?;
+    Some((position, mac.pas.take(position)))
 }
 
 #[cfg(target_arch = "arm")]
-pub(crate) fn restore_to_pas(id: ContextId, position: u8, original_head: u8) {
-    PAS_RING.restore(id, position, original_head);
+pub(crate) fn restore_to_pas(mac: &super::MacTx, id: ContextId, position: u8, original_head: u8) {
+    mac.pas.restore(id, position, original_head);
 }
 
 /// Contexts on the PAS ring, head first.
 #[cfg(target_arch = "arm")]
-pub fn queued_pas_in_order() -> impl Iterator<Item = ContextId> {
-    let tail = PAS_RING.tail.get();
-    core::iter::successors(Some(PAS_RING.head.get()), |&index| Some(next_index(index)))
+pub fn queued_pas_in_order(engine: &super::TxEngine) -> impl Iterator<Item = ContextId> + '_ {
+    let pas = &engine.mac.pas;
+    let tail = pas.tail.get();
+    core::iter::successors(Some(pas.head.get()), |&index| Some(next_index(index)))
         .take_while(move |&index| index != tail)
-        .filter_map(|index| PAS_RING.entry(index).get())
-}
-
-/// Vendor marks the first ordinary descriptor with bit 26 and every later
-/// descriptor in the same scheduler batch with bit 27 before
-/// `txp_build_pipe_descriptor(..., 0)`.
-const fn scheduler_batch_control_bits(original: u32, staged: u8) -> u32 {
-    original | if staged == 0 { 1 << 26 } else { 0x0800_0000 }
+        .filter_map(|index| pas.entry(index).get())
 }
 
 /// Select one PAS-ring frame, reserve its mapped idle pipe slot, and emit the
@@ -976,39 +1012,39 @@ pub fn reserve_non_aggregate_scheduler_in_batch(
     retained: &mut RetainedHostTx,
     pipe: u8,
     slot: u8,
-    staged: u8,
     engine: &crate::tx::TxEngine,
 ) -> Result<HostSchedulerReservation, SchedulerReserveError> {
-    reserve_non_aggregate_scheduler_at(retained, Some((pipe, slot, staged)), engine)
+    reserve_non_aggregate_scheduler_at(retained, Some((pipe, slot)), engine)
 }
 
 #[cfg(target_arch = "arm")]
 fn reserve_non_aggregate_scheduler_at(
     retained: &mut RetainedHostTx,
-    batch: Option<(u8, u8, u8)>,
+    batch: Option<(u8, u8)>,
     engine: &crate::tx::TxEngine,
 ) -> Result<HostSchedulerReservation, SchedulerReserveError> {
     if retained.phase != HostTxPhase::PasQueued {
         return Err(SchedulerReserveError::WrongPhase);
     }
-    if crate::mac::low_mac().receive_gate.get() != 0 {
+    if crate::mac::low_mac().receive_gate.get() {
         return Err(SchedulerReserveError::SchedulerBlocked);
     }
 
     let id = retained.context;
-    let context = id.get();
+    let context = engine.mac.context(id);
     let policy = engine
         .protection
         .get(usize::from(context.interface.get()))
         .copied()
         .unwrap_or(crate::tx::ProtectionPolicy::DISABLED);
-    crate::tx::apply_protection_policy(id, policy).map_err(SchedulerReserveError::Descriptor)?;
-    let pipe = scheduled_pipe(retained);
-    let ring_position = PAS_RING.position(id);
+    crate::tx::apply_protection_policy(&engine.mac.contexts, id, policy)
+        .map_err(SchedulerReserveError::Descriptor)?;
+    let pipe = scheduled_pipe(engine, retained);
+    let ring_position = engine.mac.pas.position(id);
     let decision = non_aggregate_scheduler_decision(NonAggregateSchedulerInput {
         expired: pas_submission_expired(context.submit_timer.get(), crate::platform::timer_now()),
         pipe,
-        idle_pipe_mask: idle_pipe_mask(),
+        idle_pipe_mask: idle_pipe_mask(&engine.mac.pipes),
         ring_contains_frame: ring_position.is_some(),
     });
     match decision {
@@ -1024,13 +1060,13 @@ fn reserve_non_aggregate_scheduler_at(
         return Err(SchedulerReserveError::LeaveQueued);
     };
 
-    let (slot, staged) = if let Some((batch_pipe, slot, staged)) = batch {
+    let slot = if let Some((batch_pipe, slot)) = batch {
         if batch_pipe != pipe {
             return Err(SchedulerReserveError::LeaveQueued);
         }
-        (slot & 3, staged)
+        slot & 3
     } else {
-        (pipes().pipe(pipe).producer.get() & 3, 0)
+        engine.mac.pipes.pipe(pipe).producer.get() & 3
     };
     let protected = context.protection.get();
     if protected.is_some() && batch.is_some() {
@@ -1042,7 +1078,7 @@ fn reserve_non_aggregate_scheduler_at(
     } else {
         slot
     };
-    let record = pipes().pipe(pipe);
+    let record = engine.mac.pipes.pipe(pipe);
     if record.slot(slot).frame.get().is_some()
         || prefix_slot.is_some_and(|prefix| record.slot(prefix).frame.get().is_some())
     {
@@ -1054,15 +1090,11 @@ fn reserve_non_aggregate_scheduler_at(
     let command = packet_ram::tx_command(usize::from(pipe), usize::from(slot)) as u32;
     let original_flags = context.flags.get();
 
-    let original_ring_head = PAS_RING.take(ring_position);
-    context.flags.set(
-        scheduler_batch_control_bits(original_flags, staged)
-            | if protected.is_some_and(|timing| timing.kind == Protection::CtsToSelf) {
-                1 << 15
-            } else {
-                0
-            },
-    );
+    let original_ring_head = engine.mac.pas.take(ring_position);
+    let mut flags = original_flags;
+    flags.suppress_success_backoff |=
+        protected.is_some_and(|timing| timing.kind == Protection::CtsToSelf);
+    context.flags.set(flags);
     let original_slot = record.slot(slot).reserve(id, context.frame_kind.get());
     let original_prefix = protected.map(|timing| {
         let prefix = prefix_slot.unwrap();
@@ -1085,7 +1117,10 @@ fn reserve_non_aggregate_scheduler_at(
         Ok(())
     });
     if let Err(error) = emitted {
-        PAS_RING.restore(id, ring_position, original_ring_head);
+        engine
+            .mac
+            .pas
+            .restore(id, ring_position, original_ring_head);
         context.flags.set(original_flags);
         record.slot(slot).restore(original_slot);
         if let Some((prefix, image)) = original_prefix {
@@ -1106,9 +1141,9 @@ fn reserve_non_aggregate_scheduler_at(
 
 /// Pipes that are not armed, as a bit mask.
 #[cfg(target_arch = "arm")]
-fn idle_pipe_mask() -> u8 {
+fn idle_pipe_mask(pipes: &super::Pipes) -> u8 {
     (0..4_u8)
-        .filter(|&pipe| pipes().pipe(pipe).state.get() == 0)
+        .filter(|&pipe| pipes.pipe(pipe).state.get() == PipeState::Idle)
         .fold(0, |mask, pipe| mask | (1 << pipe))
 }
 
@@ -1137,6 +1172,7 @@ pub enum HostAdmissionError {
 /// original HIF buffer. This stops at the `tx_lmac_req_submit` boundary.
 #[cfg(target_arch = "arm")]
 pub fn admit_host_tx(
+    engine: &super::TxEngine,
     buffer: crate::hif::RequestBuffer,
     interface: u8,
     link: u8,
@@ -1145,22 +1181,15 @@ pub fn admit_host_tx(
         Ok(request) => request,
         Err(_) => return Err((buffer, HostAdmissionError::MalformedRequest)),
     };
-    let Some(id) = contexts().allocate_host() else {
+    let Some(id) = engine.mac.contexts.allocate_host() else {
         return Err((buffer, HostAdmissionError::PoolEmpty));
     };
-    let context = id.get();
-    let flags = 0x0080_0000
-        | ((request.ht_tx_parameters >> 11) & 0xe0)
-        | if request.flags & 1 != 0 {
-            0x0001_0000
-        } else {
-            0
-        }
-        | if request.ht_tx_parameters & 3 == 1 {
-            8
-        } else {
-            0
-        };
+    let context = engine.mac.context(id);
+    let flags = TxFlags {
+        aggregate: (request.ht_tx_parameters >> 11) & 0x20 != 0,
+        two_stream: request.ht_tx_parameters & 3 == 1,
+        ..TxFlags::default()
+    };
     context.class.set(CLASS_HOST);
     context.frame.set(request.frame.as_ptr() as u32);
     context
@@ -1194,6 +1223,7 @@ pub fn admit_host_tx(
         release: buffer.into_release(),
         packet_id,
         phase: HostTxPhase::Submitted,
+        block_ack: None,
     })
 }
 
@@ -1312,7 +1342,7 @@ mod tests {
         frame[4] = 0x02;
         frame[24..26].copy_from_slice(&0x0065_u16.to_le_bytes());
 
-        let classification = classify_header(&frame, 0x0080_0000);
+        let classification = classify_header(&frame, TxFlags::default());
         assert_eq!(
             classification,
             Ok(HeaderClassification {
@@ -1321,7 +1351,12 @@ mod tests {
                 payload_length: 14,
                 qos_control: 0x0065,
                 tid: 5,
-                flags: 0x20f0_1201,
+                flags: TxFlags {
+                    header_duration: true,
+                    no_response: true,
+                    ack_policy: 3,
+                    ..TxFlags::default()
+                },
                 assign_sequence: true,
             })
         );
@@ -1340,16 +1375,17 @@ mod tests {
         frame[18..20].copy_from_slice(&0x0120_u16.to_le_bytes());
 
         assert_eq!(
-            classify_header(&frame, 0),
+            classify_header(&frame, TxFlags::default()),
             Ok(HeaderClassification {
                 frame_control: 0x0084,
                 header_length: 20,
                 payload_length: 0,
                 qos_control: 0,
                 tid: 3,
-                // Bit 14 marks the BlockAck response class, which is what a
-                // BlockAckReq is answered with and what the host path retires on.
-                flags: 0x5000,
+                flags: TxFlags {
+                    expects_block_ack: true,
+                    ..TxFlags::default()
+                },
                 assign_sequence: false,
             })
         );
@@ -1362,7 +1398,7 @@ mod tests {
         frame[4] = 0x03;
         frame[30..32].copy_from_slice(&0x0002_u16.to_le_bytes());
 
-        let classification = classify_header(&frame, 0);
+        let classification = classify_header(&frame, TxFlags::default());
         assert_eq!(classification.map(|value| value.header_length), Ok(36));
         assert_eq!(classification.map(|value| value.payload_length), Ok(12));
         assert_eq!(classification.map(|value| value.tid), Ok(2));
@@ -1412,23 +1448,6 @@ mod tests {
                 ..ready
             }),
             NonAggregateSchedulerDecision::Complete(10)
-        );
-    }
-
-    #[test]
-    fn ordinary_batch_marks_first_and_later_descriptors_differently() {
-        let original = 0x0000_1234;
-        assert_eq!(
-            scheduler_batch_control_bits(original, 0),
-            original | 0x0400_0000
-        );
-        assert_eq!(
-            scheduler_batch_control_bits(original, 1),
-            original | 0x0800_0000
-        );
-        assert_eq!(
-            scheduler_batch_control_bits(original, 3),
-            original | 0x0800_0000
         );
     }
 

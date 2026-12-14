@@ -7,9 +7,28 @@
 pub enum JoinError {
     Unsupported,
     NotConfigured,
-    ScanActive,
     VifState,
     Channel,
+}
+
+/// Validate STA JOIN preconditions without tearing down existing radio/AP
+/// state. Returns the own MAC address needed by [`activate_sta`].
+#[cfg(target_arch = "arm")]
+pub fn validate_sta_join(
+    engine: &crate::tx::TxEngine,
+    station_id: Option<[u8; 6]>,
+    interface: crate::vif::Interface,
+    request: &crate::wsm::JoinRequest<'_>,
+) -> Result<[u8; 6], JoinError> {
+    if !request.supported_sta_shape() {
+        return Err(JoinError::Unsupported);
+    }
+    if !engine.quiescent() {
+        return Err(JoinError::VifState);
+    }
+    let station_id = station_id.ok_or(JoinError::NotConfigured)?;
+    crate::vif::join_gate(interface, request.channel_number).map_err(|_| JoinError::VifState)?;
+    Ok(station_id)
 }
 
 /// Activate the minimal vendor STA-BSS state and program its operating channel.
@@ -20,25 +39,12 @@ pub fn activate_sta(
     engine: &crate::tx::TxEngine,
     crypto: &mut crate::crypto::Crypto,
     radio: &mut crate::radio::Radio,
-    scanning: bool,
-    station_id: Option<[u8; 6]>,
+    station_id: [u8; 6],
     interface: crate::vif::Interface,
     request: &crate::wsm::JoinRequest<'_>,
 ) -> Result<(), JoinError> {
     engine.ba.reset();
     radio.reset_block_ack(crypto);
-    if !request.supported_sta_shape() {
-        return Err(JoinError::Unsupported);
-    }
-    if scanning {
-        return Err(JoinError::ScanActive);
-    }
-    if !crate::tx::probe_runtime_quiescent(engine) {
-        return Err(JoinError::VifState);
-    }
-    let station_id = station_id.ok_or(JoinError::NotConfigured)?;
-    crate::vif::join_gate(interface, request.channel_number).map_err(|_| JoinError::VifState)?;
-
     crate::vif::teardown(interface);
     if crate::phy::run_channel_transition(request.channel_number, 100_000).is_err() {
         crate::vif::teardown(interface);
@@ -58,13 +64,9 @@ pub fn activate_sta(
 #[cfg(target_arch = "arm")]
 pub fn listen(
     engine: &crate::tx::TxEngine,
-    scanning: bool,
     request: &crate::wsm::StartRequest<'_>,
 ) -> Result<(), JoinError> {
-    if scanning {
-        return Err(JoinError::ScanActive);
-    }
-    if crate::vif::any_active() || !crate::tx::probe_runtime_quiescent(engine) {
+    if crate::vif::any_active() || !engine.quiescent() {
         return Err(JoinError::VifState);
     }
     crate::phy::run_channel_transition(request.channel_number, 100_000)
@@ -74,6 +76,22 @@ pub fn listen(
     Ok(())
 }
 
+/// Validate an AP START before any live access point is stopped.
+#[cfg(target_arch = "arm")]
+pub fn validate_ap_start(
+    engine: &crate::tx::TxEngine,
+    station_id: Option<[u8; 6]>,
+    interface: crate::vif::Interface,
+    request: &crate::wsm::StartRequest<'_>,
+) -> Result<[u8; 6], JoinError> {
+    if !engine.quiescent() {
+        return Err(JoinError::VifState);
+    }
+    let own_mac = station_id.ok_or(JoinError::NotConfigured)?;
+    crate::vif::join_gate(interface, request.channel_number).map_err(|_| JoinError::VifState)?;
+    Ok(own_mac)
+}
+
 /// START: an access point on `interface`, programmed as a joined station
 /// is but with no BSSID entry: it receives what is sent to its own address.
 #[cfg(target_arch = "arm")]
@@ -81,21 +99,12 @@ pub fn activate_ap(
     engine: &crate::tx::TxEngine,
     crypto: &mut crate::crypto::Crypto,
     radio: &mut crate::radio::Radio,
-    scanning: bool,
-    station_id: Option<[u8; 6]>,
+    own_mac: [u8; 6],
     interface: crate::vif::Interface,
     request: &crate::wsm::StartRequest<'_>,
 ) -> Result<(), JoinError> {
     engine.ba.reset();
     radio.reset_block_ack(crypto);
-    if scanning {
-        return Err(JoinError::ScanActive);
-    }
-    if !crate::tx::probe_runtime_quiescent(engine) {
-        return Err(JoinError::VifState);
-    }
-    let own_mac = station_id.ok_or(JoinError::NotConfigured)?;
-    crate::vif::join_gate(interface, request.channel_number).map_err(|_| JoinError::VifState)?;
     crate::vif::teardown(interface);
     if crate::phy::run_channel_transition(request.channel_number, 100_000).is_err() {
         crate::vif::teardown(interface);
@@ -145,6 +154,9 @@ pub fn return_from_scan(interface: u8) -> bool {
     let Some(state) = crate::vif::snapshot(interface) else {
         return false;
     };
+    if !state.phase.is_operating() {
+        return false;
+    }
     crate::mac::low_mac().pas(2_usize).activity.set(0);
     let bssid = (state.phase.role() != Some(crate::vif::Role::AccessPoint)).then_some(state.bssid);
     program_joined_mac(interface, bssid)
@@ -157,13 +169,13 @@ pub fn reset(
     radio: &mut crate::radio::Radio,
     interface: crate::vif::Interface,
 ) -> bool {
+    if crate::vif::is_active(interface.index()) && !engine.quiescent() {
+        return false;
+    }
     engine.ba.reset();
     radio.reset_block_ack(crypto);
     if !crate::vif::is_active(interface.index()) {
         return true;
-    }
-    if !crate::tx::probe_runtime_quiescent(engine) {
-        return false;
     }
     crate::vif::teardown(interface);
     if crate::vif::any_active() {

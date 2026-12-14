@@ -13,9 +13,10 @@ use crate::scan;
 use crate::tx;
 use crate::vif;
 use crate::wsm::{
-    ConfigurationRequest, Request, STATUS_FAILURE, StartMode, TxConfirmFormat, TxPowerRange,
-    TxRequest, encode_configuration_response, encode_join_response, encode_read_mib_data_response,
-    encode_read_mib_response, encode_status_response, encode_tx_confirm,
+    ConfigurationRequest, Request, STATUS_FAILURE, StartMode, TxConfirmFormat, TxConfirmation,
+    TxPowerRange, TxRequest, encode_configuration_response, encode_join_response,
+    encode_read_mib_data_response, encode_read_mib_response, encode_status_response,
+    encode_tx_confirm,
 };
 
 use crate::key_change;
@@ -26,17 +27,6 @@ pub(crate) fn key_change_pending(firmware: &crate::firmware::Firmware) -> bool {
         .held_request
         .as_ref()
         .is_some_and(|held| key_change::is_key_change(held.request.id))
-}
-
-pub fn encode_debug_event(event_id: u32, data: u32, output: &mut [u8]) -> Option<usize> {
-    if output.len() < 12 {
-        return None;
-    }
-    output[..2].copy_from_slice(&12_u16.to_le_bytes());
-    output[2..4].copy_from_slice(&0x0805_u16.to_le_bytes());
-    output[4..8].copy_from_slice(&event_id.to_le_bytes());
-    output[8..12].copy_from_slice(&data.to_le_bytes());
-    Some(12)
 }
 
 fn service_management_request(
@@ -56,12 +46,18 @@ fn service_management_request(
             *publish_response = false;
             Ok(0)
         }
-        tx::HostManagementTxReport::Failed { packet_id, .. } => {
-            encode_tx_confirm(format, packet_id, STATUS_FAILURE, 0, 0, output)
-        }
+        tx::HostManagementTxReport::Failed { packet_id, .. } => encode_tx_confirm(
+            format,
+            TxConfirmation::simple(packet_id, STATUS_FAILURE, 0, 0),
+            output,
+        ),
         _ => {
             *publish_response = false;
-            encode_tx_confirm(format, 0, STATUS_FAILURE, 0, 0, output)
+            encode_tx_confirm(
+                format,
+                TxConfirmation::simple(0, STATUS_FAILURE, 0, 0),
+                output,
+            )
         }
     }
 }
@@ -183,9 +179,7 @@ const DRAIN_US: u32 = 1_000_000;
 /// bound.
 fn waits_for_drain(firmware: &crate::firmware::Firmware, request: &ReceivedRequest) -> bool {
     match request.id {
-        crate::wsm::RESET_REQ_ID => {
-            request.link_id == 0 && !crate::tx::probe_runtime_quiescent(firmware.tx_engine)
-        }
+        crate::wsm::RESET_REQ_ID => request.link_id == 0 && !firmware.tx_engine.quiescent(),
         crate::wsm::TX_REQ_ID => {
             !firmware.host_tx_driver.management_runtime_available()
                 && crate::wsm::TxRequest::parse(request.buffer.payload())
@@ -200,14 +194,13 @@ fn waits_for_drain(firmware: &crate::firmware::Firmware, request: &ReceivedReque
 /// uplink bursts fill A-MPDUs quickly without starving other lanes.
 ///
 /// The caller must not re-enter this lane before the call returns.
-pub fn service_one(firmware: &mut crate::firmware::Firmware) {
+pub fn service_one(firmware: &mut crate::firmware::Firmware, now: u32) {
     for _ in 0..4 {
         // A held request bypasses poll_request's response-storage check. Leave
         // its owner in place until both queue space and a reply buffer are free.
         if !firmware.transport.output_available() {
             return;
         }
-        let now = crate::platform::timer_now();
         let Some(HeldRequest { request, since }) = firmware.held_request.take().or_else(|| {
             firmware
                 .transport
@@ -224,8 +217,8 @@ pub fn service_one(firmware: &mut crate::firmware::Firmware) {
         {
             // Confirming owners cannot emit again. RX jobs do not hold this gate:
             // their captured epochs already prevent publication after revocation.
-            let quiet = firmware.host_tx_driver.key_change_drained()
-                && tx::probe_runtime_quiescent(firmware.tx_engine);
+            let quiet =
+                firmware.host_tx_driver.key_change_drained() && firmware.tx_engine.quiescent();
             match change.progress(firmware.crypto, quiet, since, now) {
                 key_change::Progress::Waiting => {
                     firmware.held_request = Some(HeldRequest { request, since });
@@ -240,7 +233,7 @@ pub fn service_one(firmware: &mut crate::firmware::Firmware) {
             }
             None
         };
-        if !dispatch_single_request(firmware, request, key_status) {
+        if !dispatch_single_request(firmware, request, key_status, now) {
             return;
         }
     }
@@ -252,6 +245,7 @@ fn dispatch_single_request(
     firmware: &mut crate::firmware::Firmware,
     request: ReceivedRequest,
     key_status: Option<u32>,
+    now: u32,
 ) -> bool {
     let crate::firmware::Firmware {
         transport,
@@ -311,13 +305,29 @@ fn dispatch_single_request(
                 encode_configuration_response(station_id, tx_power_ranges, output)
             }
             Request::StartScan(request) => {
-                let status = match request.map(|request| scan.begin(&request, request_if_id)) {
-                    Ok(Ok(())) => {
-                        power_save.invalidate_beacon();
-                        0
+                let status = match request {
+                    Ok(_) if vif::is_scanning() => 4,
+                    Ok(request) => {
+                        if !vif::begin_scan(request_if_id) {
+                            4
+                        } else {
+                            match scan.begin(&request, request_if_id) {
+                                Ok(()) => {
+                                    power_save.invalidate_beacon();
+                                    0
+                                }
+                                Err(scan::ScanError::Busy) => {
+                                    vif::finish_scan();
+                                    4
+                                }
+                                Err(_) => {
+                                    vif::finish_scan();
+                                    2
+                                }
+                            }
+                        }
                     }
-                    Ok(Err(scan::ScanError::Busy)) => 4,
-                    _ => 2,
+                    Err(_) => 2,
                 };
                 status_response(status, output)
             }
@@ -325,7 +335,6 @@ fn dispatch_single_request(
                 // JOIN already publishes the active VIF, channel, and rate
                 // state used by this firmware; what is left is the
                 // beacon-loss count.
-                let now = crate::platform::timer_now();
                 let status = parameters
                     .map(|parameters| {
                         power_save.set_aid(parameters.aid);
@@ -384,9 +393,9 @@ fn dispatch_single_request(
                         0
                     }
                     Ok(_) => {
-                        ap.stop();
+                        ap.stop(events);
                         power_save.reset();
-                        host_tx_driver.reset(crypto);
+                        host_tx_driver.reset(events, crypto);
                         beacons.reset();
                         if join::reset(events, crypto, radio, interface) {
                             0
@@ -406,10 +415,7 @@ fn dispatch_single_request(
                 // A failed SET_PM would deadlock cw1200 while joined; a
                 // malformed one keeps the current mode.
                 if let Ok((mode, idle)) = request {
-                    power_save.set_mode(
-                        crate::power_save::Mode::from_set_pm(mode, idle),
-                        crate::platform::timer_now(),
-                    );
+                    power_save.set_mode(crate::power_save::Mode::from_set_pm(mode, idle), now);
                 }
                 pending.set_pm_complete = true;
                 status_response(0, output)
@@ -442,19 +448,31 @@ fn dispatch_single_request(
                 status_response(status, output)
             }
             Request::Join(request) => {
-                power_save.reset();
                 let status = match request {
-                    Ok(join_request) => join::activate_sta(
+                    Ok(_) if vif::is_scanning() => STATUS_FAILURE,
+                    Ok(join_request) => join::validate_sta_join(
                         events,
-                        crypto,
-                        radio,
-                        scan.active_interface().is_some(),
                         configuration.station_id(),
                         interface,
                         &join_request,
                     )
-                    .map(|_| beacons.join(join_request.beacon_interval))
-                    .map(|()| 0)
+                    .and_then(|station_id| {
+                        ap.stop(events);
+                        join::activate_sta(
+                            events,
+                            crypto,
+                            radio,
+                            station_id,
+                            interface,
+                            &join_request,
+                        )
+                    })
+                    .map(|()| {
+                        power_save.reset();
+                        beacons.reset();
+                        beacons.join(join_request.beacon_interval);
+                        0
+                    })
                     .unwrap_or(STATUS_FAILURE),
                     Err(_) => STATUS_FAILURE,
                 };
@@ -482,20 +500,21 @@ fn dispatch_single_request(
                     );
                     if admitted {
                         // Its PM bit is clear: the AP takes us for awake.
-                        power_save.on_traffic(crate::platform::timer_now());
+                        power_save.on_traffic(now);
                         publish_response = false;
                         admitted_data_tx = true;
                         Ok(0)
                     } else {
-                        encode_tx_confirm(confirm_format, packet_id, STATUS_FAILURE, 0, 0, output)
+                        encode_tx_confirm(
+                            confirm_format,
+                            TxConfirmation::simple(packet_id, STATUS_FAILURE, 0, 0),
+                            output,
+                        )
                     }
                 } else if !host_tx_driver.management_runtime_available() {
                     encode_tx_confirm(
                         confirm_format,
-                        tx_request.packet_id,
-                        STATUS_FAILURE,
-                        0,
-                        0,
+                        TxConfirmation::simple(tx_request.packet_id, STATUS_FAILURE, 0, 0),
                         output,
                     )
                 } else {
@@ -504,7 +523,7 @@ fn dispatch_single_request(
                     }
                     // EAPOL, management, a null: its PM bit clear wakes the AP.
                     if tx_request.is_unicast() {
-                        power_save.on_traffic(crate::platform::timer_now());
+                        power_save.on_traffic(now);
                     }
                     service_management_request(
                         events,
@@ -522,38 +541,46 @@ fn dispatch_single_request(
                     .get(..4)
                     .map(|value| u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
                     .unwrap_or(0);
-                encode_tx_confirm(confirm_format, packet_id, STATUS_FAILURE, 0, 0, output)
+                encode_tx_confirm(
+                    confirm_format,
+                    TxConfirmation::simple(packet_id, STATUS_FAILURE, 0, 0),
+                    output,
+                )
             }
             // Do not report success for commands whose state effects are not
             // implemented. A complete status word lets cw1200 fail the
             // command cleanly instead of proceeding on false assumptions.
             Request::Start(request) => {
-                let status = request
-                    .ok()
-                    .and_then(|request| {
-                        let scanning = scan.active_interface().is_some();
-                        match request.mode {
-                            StartMode::Listen => join::listen(events, scanning, &request).ok(),
+                let status = if vif::is_scanning() {
+                    STATUS_FAILURE
+                } else {
+                    request
+                        .ok()
+                        .and_then(|request| match request.mode {
+                            StartMode::Listen => join::listen(events, &request).ok(),
                             StartMode::AccessPoint => ap
                                 .start(
                                     events,
                                     crypto,
                                     radio,
-                                    scanning,
                                     configuration.station_id(),
                                     interface,
                                     &request,
                                 )
                                 .ok(),
-                        }
-                    })
-                    .map_or(STATUS_FAILURE, |()| 0);
+                        })
+                        .map_or(STATUS_FAILURE, |()| {
+                            power_save.reset();
+                            beacons.reset();
+                            0
+                        })
+                };
                 status_response(status, output)
             }
             Request::BeaconTransmit(enable) => {
                 let status = enable
                     .ok()
-                    .and_then(|enable| ap.set_beaconing(enable).ok())
+                    .and_then(|enable| ap.set_beaconing(events, enable).ok())
                     .map_or(STATUS_FAILURE, |()| 0);
                 status_response(status, output)
             }

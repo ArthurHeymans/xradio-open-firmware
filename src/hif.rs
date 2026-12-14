@@ -276,6 +276,20 @@ fn tx_shared() -> &'static HifShared {
     unsafe { &*(TX_DESCRIPTOR_BASE as *const HifShared) }
 }
 
+/// Reads the activation word once, then polls startup status until the ready
+/// bit clears or `max_polls` is exhausted.
+pub(crate) fn try_activate(max_polls: u32) -> bool {
+    let shared = tx_shared();
+    let _ = shared.activation.get();
+    for _ in 0..max_polls {
+        if !shared.startup_status.is_set(HifStartup::WAIT) {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
 /// A ring of RX FIFO tokens; as many fit as there are output descriptors.
 struct ReturnedRx {
     tokens: [Option<RxToken>; 64],

@@ -84,13 +84,68 @@ pub enum ProbeBuildError {
     CryptoFailure,
 }
 
+/// MAC-level TX state owned by [`TxEngine`]. Kept in `Cell`s so internal
+/// helpers can borrow contexts and pipes while mutating MAC state across
+/// cooperative passes.
+pub(crate) struct MacTx {
+    /// Duration word whose sequence number advances on the next TX end.
+    #[cfg(target_arch = "arm")]
+    pub(crate) pending_sequence: core::cell::Cell<Option<u8>>,
+    pub(crate) retry_random: core::cell::Cell<u32>,
+    #[cfg(target_arch = "arm")]
+    pub(crate) sequences: SequenceCounters,
+    #[cfg(target_arch = "arm")]
+    pub(crate) tbtt_events: core::cell::Cell<u32>,
+    #[cfg(target_arch = "arm")]
+    pub(crate) completions: CompletionRing,
+    #[cfg(target_arch = "arm")]
+    pub(crate) aggregates: aggregate::Aggregates,
+    #[cfg(target_arch = "arm")]
+    pub(crate) pas: PasRing,
+    pub(crate) pipes: Pipes,
+    pub(crate) contexts: Contexts,
+}
+
+impl MacTx {
+    pub(crate) const fn new() -> Self {
+        Self {
+            #[cfg(target_arch = "arm")]
+            pending_sequence: core::cell::Cell::new(None),
+            retry_random: core::cell::Cell::new(0x1234_5678),
+            #[cfg(target_arch = "arm")]
+            sequences: SequenceCounters::new(),
+            #[cfg(target_arch = "arm")]
+            tbtt_events: core::cell::Cell::new(0),
+            #[cfg(target_arch = "arm")]
+            completions: CompletionRing::new(),
+            #[cfg(target_arch = "arm")]
+            aggregates: aggregate::Aggregates::new(),
+            #[cfg(target_arch = "arm")]
+            pas: PasRing::new(),
+            pipes: Pipes::new(),
+            contexts: Contexts::new(),
+        }
+    }
+
+    pub(crate) fn context(&self, id: ContextId) -> &TxContext {
+        self.contexts.get(id)
+    }
+}
+
 /// The TX engine's runtime: it consumes the MAC event FIFO, tracks the frames
 /// it published and their completions, and owns the scratch frame used to
 /// prepare probes and host management frames. The firmware creates one and
 /// passes it to whichever subsystem currently services the MAC.
 pub struct TxEngine {
+    pub(crate) mac: MacTx,
     #[cfg(target_arch = "arm")]
-    pub(crate) probe: ActiveProbeRuntime,
+    pub(crate) backend: SingleProbeMacBackend,
+    #[cfg(target_arch = "arm")]
+    pub(crate) publisher: Publisher,
+    #[cfg(target_arch = "arm")]
+    pub(crate) probe_completed_count: u32,
+    #[cfg(target_arch = "arm")]
+    pub(crate) probe_diagnostic: u16,
     pub(crate) scratch: PreparedProbe,
     pub ba: ba::PeerSessions,
     /// The peer's minimum MPDU start spacing (association MIB), 0..=7.
@@ -111,20 +166,65 @@ impl TxEngine {
     /// Changes whenever the MAC reports an event or completes a frame.
     pub fn activity(&self, activity: crate::activity::Activity) -> crate::activity::Activity {
         #[cfg(target_arch = "arm")]
-        let activity = activity.with(self.probe.backend.serviced);
+        let activity = activity.with(self.backend.serviced);
         activity
     }
 
     /// The host's rate policies, which the MAC backend's retries follow.
     #[cfg(target_arch = "arm")]
     pub fn rate_policies(&mut self) -> &mut crate::rate_policy::RatePolicies {
-        &mut self.probe.backend.rate_policies
+        &mut self.backend.rate_policies
+    }
+
+    /// Whether no probe, management frame, internal context, PAS frame,
+    /// completion, or active TX slot is in flight.
+    #[cfg(target_arch = "arm")]
+    pub fn quiescent(&self) -> bool {
+        matches!(self.publisher, Publisher::Idle)
+            && self.mac.contexts.internal_in_use() == 0
+            && self.mac.contexts.active_pas.get() == 0
+            && self.mac.completions.is_empty()
+            && self.mac.pipes.active_tx.get() == 0
+    }
+
+    /// Whether the single-context probe/management publisher owns a frame.
+    #[cfg(target_arch = "arm")]
+    pub fn publisher_active(&self) -> bool {
+        !matches!(self.publisher, Publisher::Idle)
+    }
+
+    /// Count of MAC TBTT events observed by the event loop.
+    #[cfg(target_arch = "arm")]
+    pub fn tbtt_events(&self) -> u32 {
+        self.mac.tbtt_events.get()
+    }
+
+    /// The four MAC TX pipes, for hardware startup initialization.
+    pub(crate) fn pipes(&self) -> &Pipes {
+        &self.mac.pipes
+    }
+
+    /// Lease the last internal context's packet-RAM buffer for AP beaconing.
+    pub fn lease_beacon_buffer(&self) -> Option<BeaconLease> {
+        self.mac.contexts.reserve_beacon_buffer()
+    }
+
+    /// Return a previously leased AP beacon buffer to the internal pool.
+    pub fn release_beacon_buffer(&self, lease: BeaconLease) {
+        self.mac.contexts.release_beacon_buffer(lease);
     }
 
     pub const fn new() -> Self {
         Self {
+            mac: MacTx::new(),
             #[cfg(target_arch = "arm")]
-            probe: ActiveProbeRuntime::new(),
+            backend: SingleProbeMacBackend::new(),
+            #[cfg(target_arch = "arm")]
+            publisher: Publisher::Idle,
+            #[cfg(target_arch = "arm")]
+            probe_completed_count: 0,
+            #[cfg(target_arch = "arm")]
+            probe_diagnostic: 0,
             scratch: PreparedProbe::new(),
             ba: ba::PeerSessions::new(),
             mpdu_start_spacing: 0,

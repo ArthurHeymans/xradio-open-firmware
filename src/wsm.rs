@@ -82,6 +82,8 @@ pub const SUSPEND_RESUME_IND_ID: u16 = 0x080c;
 pub const EDCA_PARAMS_RESP_ID: u16 = 0x0413;
 /// A received frame.
 pub const RECEIVE_IND_ID: u16 = 0x0804;
+/// XR819 open-firmware debug event indication.
+pub const DEBUG_EVENT_IND_ID: u16 = 0x0805;
 
 pub const STATUS_SUCCESS: u32 = 0;
 pub const STATUS_FAILURE: u32 = 1;
@@ -146,6 +148,164 @@ struct StartupIndicationWire {
     firmware_version: U16,
     label: [u8; 128],
     config: [U32; 4],
+}
+
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+#[repr(C)]
+struct StatusWire {
+    status: U32,
+}
+
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+#[repr(C)]
+struct ReadMibResponseWire {
+    status: U32,
+    mib_id: U16,
+    length: U16,
+}
+
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+#[repr(C)]
+struct JoinResponseWire {
+    status: U32,
+    min_power_level: U32,
+    max_power_level: U32,
+}
+
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+#[repr(C)]
+struct TxConfirmPrefixWire {
+    packet_id: U32,
+    status: U32,
+    tx_rate: u8,
+    ack_failures: u8,
+    flags: U16,
+}
+
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+#[repr(C)]
+struct Cw1200TxConfirmWire {
+    prefix: TxConfirmPrefixWire,
+    _delay: [u8; 8],
+}
+
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+#[repr(C)]
+struct Xr819TxConfirmWire {
+    prefix: TxConfirmPrefixWire,
+    rate_try: [U32; 3],
+    _tail: [u8; 8],
+}
+
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+#[repr(C)]
+struct SetPmCompleteWire {
+    status: U32,
+    psm: U32,
+}
+
+/// Shared layout of the 16-byte message header written in front of a received
+/// frame. `radio` writes its four little-endian words directly into the DMA
+/// headroom so the frame stays zero-copy.
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+#[repr(C)]
+pub(crate) struct ReceiveIndicationHeaderWire {
+    len: U16,
+    id: U16,
+    status: U32,
+    channel: U16,
+    rate: u8,
+    rcpi: u8,
+    flags: U32,
+}
+
+impl ReceiveIndicationHeaderWire {
+    fn new(if_id: u8, len: u16, status: u32, channel: u16, rate: u8, rcpi: u8, flags: u32) -> Self {
+        Self {
+            len: len.into(),
+            id: receive_indication_id(if_id).into(),
+            status: status.into(),
+            channel: channel.into(),
+            rate,
+            rcpi,
+            flags: flags.into(),
+        }
+    }
+
+    pub(crate) fn words(self) -> [u32; 4] {
+        let bytes = self.as_bytes();
+        core::array::from_fn(|index| {
+            let word = &bytes[index * 4..index * 4 + 4];
+            u32::from_le_bytes([word[0], word[1], word[2], word[3]])
+        })
+    }
+}
+
+pub(crate) fn receive_indication_id(if_id: u8) -> u16 {
+    0x0804 | (u16::from(if_id.min(2)) << 6)
+}
+
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+#[repr(C)]
+struct ScanCompleteWire {
+    status: U32,
+    psm: u8,
+    num_channels: u8,
+    diagnostics: U16,
+}
+
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+#[repr(C)]
+struct ConfigurationResponseWire {
+    status: U32,
+    station_id: [u8; 6],
+    band: u8,
+    _pad: u8,
+    capability: U32,
+    ranges: [[U32; 3]; 2],
+}
+
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+#[repr(C)]
+struct DebugEventWire {
+    event_id: U32,
+    data: U32,
+}
+
+const _: () = {
+    assert!(size_of::<StatusWire>() == 4);
+    assert!(size_of::<ReadMibResponseWire>() == 8);
+    assert!(size_of::<JoinResponseWire>() == 12);
+    assert!(size_of::<Cw1200TxConfirmWire>() == 20);
+    assert!(size_of::<Xr819TxConfirmWire>() == 32);
+    assert!(size_of::<SetPmCompleteWire>() == 8);
+    assert!(size_of::<ReceiveIndicationHeaderWire>() == 16);
+    assert!(size_of::<ScanCompleteWire>() == 8);
+    assert!(size_of::<ConfigurationResponseWire>() == 40);
+    assert!(size_of::<DebugEventWire>() == 8);
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxConfirmation {
+    pub packet_id: u32,
+    pub status: u32,
+    pub tx_rate: u8,
+    pub ack_failures: u8,
+    pub flags: u16,
+    pub rate_try: [u32; 3],
+}
+
+impl TxConfirmation {
+    pub const fn simple(packet_id: u32, status: u32, tx_rate: u8, ack_failures: u8) -> Self {
+        Self {
+            packet_id,
+            status,
+            tx_rate,
+            ack_failures,
+            flags: 0,
+            rate_try: [0; 3],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -934,6 +1094,32 @@ impl StartupIndication<'_> {
     }
 }
 
+fn write_wire(
+    output: &mut [u8],
+    offset: usize,
+    wire: &(impl IntoBytes + Immutable),
+) -> Result<(), Error> {
+    let bytes = wire.as_bytes();
+    let end = offset
+        .checked_add(bytes.len())
+        .ok_or(Error::OutputTooSmall)?;
+    output
+        .get_mut(offset..end)
+        .ok_or(Error::OutputTooSmall)?
+        .copy_from_slice(bytes);
+    Ok(())
+}
+
+fn tx_confirm_prefix(confirmation: TxConfirmation) -> TxConfirmPrefixWire {
+    TxConfirmPrefixWire {
+        packet_id: confirmation.packet_id.into(),
+        status: confirmation.status.into(),
+        tx_rate: confirmation.tx_rate,
+        ack_failures: confirmation.ack_failures,
+        flags: confirmation.flags.into(),
+    }
+}
+
 pub fn encode_status_response(id: u16, status: u32, output: &mut [u8]) -> Result<usize, Error> {
     const LEN: usize = HEADER_LEN + 4;
     if output.len() < LEN {
@@ -944,7 +1130,13 @@ pub fn encode_status_response(id: u16, status: u32, output: &mut [u8]) -> Result
         id,
     }
     .encode(output)?;
-    write_u32(output, HEADER_LEN, status);
+    write_wire(
+        output,
+        HEADER_LEN,
+        &StatusWire {
+            status: status.into(),
+        },
+    )?;
     Ok(LEN)
 }
 
@@ -968,38 +1160,16 @@ pub fn encode_read_mib_data_response(
         id: READ_MIB_RESP_ID,
     }
     .encode(output)?;
-    write_u32(output, HEADER_LEN, status);
-    write_u16(output, HEADER_LEN + 4, mib_id);
-    write_u16(output, HEADER_LEN + 6, data.len() as u16);
+    write_wire(
+        output,
+        HEADER_LEN,
+        &ReadMibResponseWire {
+            status: status.into(),
+            mib_id: mib_id.into(),
+            length: (data.len() as u16).into(),
+        },
+    )?;
     output[HEADER_LEN + 8..len].copy_from_slice(data);
-    Ok(len)
-}
-
-/// Finish a response whose data bytes already occupy `output[12..12 + data_len]`.
-///
-/// This avoids a second large buffer for paginated target diagnostics while
-/// retaining the ordinary read-MIB wire layout.
-#[cfg(test)]
-pub fn encode_read_mib_data_response_in_place(
-    status: u32,
-    mib_id: u16,
-    data_len: usize,
-    output: &mut [u8],
-) -> Result<usize, Error> {
-    let Some(len) = (HEADER_LEN + 8).checked_add(data_len) else {
-        return Err(Error::OutputTooSmall);
-    };
-    if len > u16::MAX as usize || output.len() < len {
-        return Err(Error::OutputTooSmall);
-    }
-    Header {
-        len: len as u16,
-        id: READ_MIB_RESP_ID,
-    }
-    .encode(output)?;
-    write_u32(output, HEADER_LEN, status);
-    write_u16(output, HEADER_LEN + 4, mib_id);
-    write_u16(output, HEADER_LEN + 6, data_len as u16);
     Ok(len)
 }
 
@@ -1028,9 +1198,15 @@ pub fn encode_join_response(
         id: JOIN_RESP_ID,
     }
     .encode(output)?;
-    write_u32(output, HEADER_LEN, status);
-    write_u32(output, HEADER_LEN + 4, min_power_level as u32);
-    write_u32(output, HEADER_LEN + 8, max_power_level as u32);
+    write_wire(
+        output,
+        HEADER_LEN,
+        &JoinResponseWire {
+            status: status.into(),
+            min_power_level: (min_power_level as u32).into(),
+            max_power_level: (max_power_level as u32).into(),
+        },
+    )?;
     Ok(LEN)
 }
 
@@ -1038,10 +1214,7 @@ pub fn encode_join_response(
 /// entry in `format`, so single and batched confirmations always match.
 pub fn encode_tx_confirm(
     format: TxConfirmFormat,
-    packet_id: u32,
-    status: u32,
-    tx_rate: u8,
-    ack_failures: u8,
+    confirmation: TxConfirmation,
     output: &mut [u8],
 ) -> Result<usize, Error> {
     let total_len = HEADER_LEN + format.entry_len();
@@ -1053,17 +1226,7 @@ pub fn encode_tx_confirm(
         id: TX_CONFIRM_ID,
     }
     .encode(output)?;
-    encode_tx_confirm_entry(
-        format,
-        packet_id,
-        status,
-        tx_rate,
-        ack_failures,
-        0,
-        [0; 3],
-        HEADER_LEN,
-        output,
-    )?;
+    encode_tx_confirm_entry(format, confirmation, HEADER_LEN, output)?;
     Ok(total_len)
 }
 
@@ -1084,42 +1247,39 @@ pub fn encode_multi_tx_confirm_header(
         id: MULTI_TX_CONFIRM_ID,
     }
     .encode(output)?;
-    write_u32(output, HEADER_LEN, count as u32);
+    let count = U32::from(count as u32);
+    write_wire(output, HEADER_LEN, &count)?;
     Ok(total_len)
 }
 
 /// One multi-TX confirm entry at `offset`. The cw1200 format leaves the
 /// media and queue delays zero and drops the rate-try words.
-#[allow(clippy::too_many_arguments)]
 pub fn encode_tx_confirm_entry(
     format: TxConfirmFormat,
-    packet_id: u32,
-    status: u32,
-    tx_rate: u8,
-    ack_failures: u8,
-    flags: u16,
-    rate_try: [u32; 3],
+    confirmation: TxConfirmation,
     offset: usize,
     output: &mut [u8],
 ) -> Result<(), Error> {
-    let Some(end) = offset.checked_add(format.entry_len()) else {
-        return Err(Error::OutputTooSmall);
-    };
-    if output.len() < end {
-        return Err(Error::OutputTooSmall);
+    let prefix = tx_confirm_prefix(confirmation);
+    match format {
+        TxConfirmFormat::Cw1200 => write_wire(
+            output,
+            offset,
+            &Cw1200TxConfirmWire {
+                prefix,
+                _delay: [0; 8],
+            },
+        ),
+        TxConfirmFormat::Xr819 => write_wire(
+            output,
+            offset,
+            &Xr819TxConfirmWire {
+                prefix,
+                rate_try: confirmation.rate_try.map(Into::into),
+                _tail: [0; 8],
+            },
+        ),
     }
-    output[offset..end].fill(0);
-    write_u32(output, offset, packet_id);
-    write_u32(output, offset + 4, status);
-    output[offset + 8] = tx_rate;
-    output[offset + 9] = ack_failures;
-    write_u16(output, offset + 10, flags);
-    if format == TxConfirmFormat::Xr819 {
-        for (index, attempts) in rate_try.into_iter().enumerate() {
-            write_u32(output, offset + 12 + index * 4, attempts);
-        }
-    }
-    Ok(())
 }
 
 pub fn encode_join_complete_indication(status: u32, output: &mut [u8]) -> Result<usize, Error> {
@@ -1142,8 +1302,14 @@ pub fn encode_set_pm_complete_indication(psm: u8, output: &mut [u8]) -> Result<u
         id: SET_PM_COMPLETE_IND_ID,
     }
     .encode(output)?;
-    write_u32(output, HEADER_LEN, 0);
-    write_u32(output, HEADER_LEN + 4, u32::from(psm));
+    write_wire(
+        output,
+        HEADER_LEN,
+        &SetPmCompleteWire {
+            status: 0.into(),
+            psm: u32::from(psm).into(),
+        },
+    )?;
     Ok(LEN)
 }
 
@@ -1165,39 +1331,25 @@ fn encode_status_indication(id: u16, status: u32, output: &mut [u8]) -> Result<u
         id,
     }
     .encode(output)?;
-    write_u32(output, HEADER_LEN, status);
+    write_wire(
+        output,
+        HEADER_LEN,
+        &StatusWire {
+            status: status.into(),
+        },
+    )?;
     Ok(LEN)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn encode_receive_indication(
+pub(crate) fn receive_indication_header_words(
     if_id: u8,
-    status: u32,
+    len: u16,
     channel: u16,
     rate: u8,
     rcpi: u8,
     flags: u32,
-    frame: &[u8],
-    output: &mut [u8],
-) -> Result<usize, Error> {
-    const METADATA_LEN: usize = 12;
-    let len = HEADER_LEN + METADATA_LEN + frame.len();
-    if if_id > 2 || len > u16::MAX as usize || output.len() < len {
-        return Err(Error::OutputTooSmall);
-    }
-
-    Header {
-        len: len as u16,
-        id: 0x0804 | (u16::from(if_id) << 6),
-    }
-    .encode(output)?;
-    write_u32(output, 4, status);
-    write_u16(output, 8, channel);
-    output[10] = rate;
-    output[11] = rcpi;
-    write_u32(output, 12, flags);
-    output[16..len].copy_from_slice(frame);
-    Ok(len)
+) -> [u32; 4] {
+    ReceiveIndicationHeaderWire::new(if_id, len, 0, channel, rate, rcpi, flags).words()
 }
 
 pub fn encode_scan_complete_indication(
@@ -1211,17 +1363,21 @@ pub fn encode_scan_complete_indication(
     if output.len() < LEN {
         return Err(Error::OutputTooSmall);
     }
-
     Header {
         len: LEN as u16,
         id: SCAN_COMPLETE_IND_ID,
     }
     .encode(output)?;
-    write_u32(output, 4, status);
-    output[8] = psm;
-    output[9] = num_channels;
-    // The two octets after the CW1200 fields carry RX and probe telemetry.
-    output[10..12].copy_from_slice(&diagnostics.to_le_bytes());
+    write_wire(
+        output,
+        HEADER_LEN,
+        &ScanCompleteWire {
+            status: status.into(),
+            psm,
+            num_channels,
+            diagnostics: diagnostics.into(),
+        },
+    )?;
     Ok(LEN)
 }
 
@@ -1234,24 +1390,50 @@ pub fn encode_configuration_response(
     if output.len() < LEN {
         return Err(Error::OutputTooSmall);
     }
-
-    output[..LEN].fill(0);
     Header {
         len: LEN as u16,
         id: 0x0409,
     }
     .encode(output)?;
-    write_u32(output, 4, 0);
-    output[8..14].copy_from_slice(&station_id);
-    output[14] = 1; // 2.4 GHz
-    write_u32(output, 16, 0x0000_3fff);
-    // Annotated `phy_get_tx_power_range` (`0x00016e9c`) publishes these as two
-    // sign-extended triples. Their maxima are SDD profile fields, not constants.
-    for (offset, range) in [20, 32].into_iter().zip(tx_power_ranges) {
-        write_u32(output, offset, range.min_power_level as u32);
-        write_u32(output, offset + 4, range.max_power_level as u32);
-        write_u32(output, offset + 8, range.stepping as u32);
+    write_wire(
+        output,
+        HEADER_LEN,
+        &ConfigurationResponseWire {
+            status: 0.into(),
+            station_id,
+            band: 1,
+            _pad: 0,
+            capability: 0x0000_3fff.into(),
+            ranges: tx_power_ranges.map(|range| {
+                [
+                    (range.min_power_level as u32).into(),
+                    (range.max_power_level as u32).into(),
+                    (range.stepping as u32).into(),
+                ]
+            }),
+        },
+    )?;
+    Ok(LEN)
+}
+
+pub fn encode_debug_event(event_id: u32, data: u32, output: &mut [u8]) -> Result<usize, Error> {
+    const LEN: usize = HEADER_LEN + 8;
+    if output.len() < LEN {
+        return Err(Error::OutputTooSmall);
     }
+    Header {
+        len: LEN as u16,
+        id: DEBUG_EVENT_IND_ID,
+    }
+    .encode(output)?;
+    write_wire(
+        output,
+        HEADER_LEN,
+        &DebugEventWire {
+            event_id: event_id.into(),
+            data: data.into(),
+        },
+    )?;
     Ok(LEN)
 }
 
@@ -1265,10 +1447,12 @@ fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, Error> {
     Ok(u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
 }
 
+#[cfg(test)]
 fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(test)]
 fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -1461,12 +1645,12 @@ mod tests {
     }
 
     #[test]
-    fn receive_indication_matches_driver_layout() {
-        let frame = [0x80, 0x00, 1, 2, 3, 4];
-        let mut output = [0; 32];
-        let length =
-            encode_receive_indication(0, 0, 6, 0, 120, 1 << 7, &frame, &mut output).unwrap();
-        assert_eq!(length, 22);
+    fn receive_indication_header_matches_driver_layout() {
+        let words = receive_indication_header_words(0, 22, 6, 0, 120, 1 << 7);
+        let mut output = [0_u8; 16];
+        for (index, word) in words.into_iter().enumerate() {
+            output[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
         assert_eq!(read_u16(&output, 0), Ok(22));
         assert_eq!(read_u16(&output, 2), Ok(0x0804));
         assert_eq!(read_u32(&output, 4), Ok(0));
@@ -1474,7 +1658,6 @@ mod tests {
         assert_eq!(output[10], 0);
         assert_eq!(output[11], 120);
         assert_eq!(read_u32(&output, 12), Ok(1 << 7));
-        assert_eq!(&output[16..22], &frame);
     }
 
     #[test]
@@ -1528,21 +1711,6 @@ mod tests {
     }
 
     #[test]
-    fn in_place_read_mib_response_preserves_existing_data() {
-        let mut output = [0xaa; 20];
-        output[12..20].copy_from_slice(b"snapshot");
-        assert_eq!(
-            encode_read_mib_data_response_in_place(0, 0xff00, 8, &mut output).unwrap(),
-            20
-        );
-        assert_eq!(Header::parse(&output).unwrap().base_id(), READ_MIB_RESP_ID);
-        assert_eq!(read_u32(&output, 4).unwrap(), 0);
-        assert_eq!(read_u16(&output, 8).unwrap(), 0xff00);
-        assert_eq!(read_u16(&output, 10).unwrap(), 8);
-        assert_eq!(&output[12..20], b"snapshot");
-    }
-
-    #[test]
     fn xr819_multi_tx_confirm_prefixes_count_and_packs_entries() {
         let mut output = [0xaa_u8; 72];
         assert_eq!(
@@ -1553,24 +1721,28 @@ mod tests {
         assert_eq!(&output[4..8], &2_u32.to_le_bytes());
         encode_tx_confirm_entry(
             TxConfirmFormat::Xr819,
-            0x1111_2222,
-            0,
-            19,
-            2,
-            1,
-            [3, 4, 5],
+            TxConfirmation {
+                packet_id: 0x1111_2222,
+                status: 0,
+                tx_rate: 19,
+                ack_failures: 2,
+                flags: 1,
+                rate_try: [3, 4, 5],
+            },
             8,
             &mut output,
         )
         .unwrap();
         encode_tx_confirm_entry(
             TxConfirmFormat::Xr819,
-            0x3333_4444,
-            0x0b,
-            21,
-            6,
-            2,
-            [7, 8, 9],
+            TxConfirmation {
+                packet_id: 0x3333_4444,
+                status: 0x0b,
+                tx_rate: 21,
+                ack_failures: 6,
+                flags: 2,
+                rate_try: [7, 8, 9],
+            },
             40,
             &mut output,
         )
@@ -1597,12 +1769,14 @@ mod tests {
         for (index, packet_id) in [0x1111_2222_u32, 0x3333_4444].into_iter().enumerate() {
             encode_tx_confirm_entry(
                 TxConfirmFormat::Cw1200,
-                packet_id,
-                0,
-                21,
-                1,
-                0,
-                [7, 8, 9],
+                TxConfirmation {
+                    packet_id,
+                    status: 0,
+                    tx_rate: 21,
+                    ack_failures: 1,
+                    flags: 0,
+                    rate_try: [7, 8, 9],
+                },
                 8 + index * 20,
                 &mut output,
             )
@@ -1619,10 +1793,6 @@ mod tests {
         let mut output = std::vec![0_u8; data.len() + 12];
         assert_eq!(
             encode_read_mib_data_response(0, 0xff00, &data, &mut output),
-            Err(Error::OutputTooSmall)
-        );
-        assert_eq!(
-            encode_read_mib_data_response_in_place(0, 0xff00, data.len(), &mut output),
             Err(Error::OutputTooSmall)
         );
     }
@@ -1692,10 +1862,7 @@ mod tests {
         assert_eq!(
             encode_tx_confirm(
                 TxConfirmFormat::Cw1200,
-                0x1234_5678,
-                STATUS_FAILURE,
-                0,
-                0,
+                TxConfirmation::simple(0x1234_5678, STATUS_FAILURE, 0, 0),
                 &mut output
             ),
             Ok(24)
@@ -1710,7 +1877,11 @@ mod tests {
     fn xr819_tx_confirm_is_36_bytes_with_rate_and_failures() {
         let mut output = [0xff_u8; 36];
         assert_eq!(
-            encode_tx_confirm(TxConfirmFormat::Xr819, 0x1234_5678, 0, 21, 6, &mut output),
+            encode_tx_confirm(
+                TxConfirmFormat::Xr819,
+                TxConfirmation::simple(0x1234_5678, 0, 21, 6),
+                &mut output
+            ),
             Ok(36)
         );
         assert_eq!(&output[..4], &[36, 0, 4, 4]);
@@ -1723,7 +1894,11 @@ mod tests {
     fn tx_confirm_rejects_short_output() {
         let mut output = [0_u8; 23];
         assert_eq!(
-            encode_tx_confirm(TxConfirmFormat::Cw1200, 1, 0, 0, 0, &mut output),
+            encode_tx_confirm(
+                TxConfirmFormat::Cw1200,
+                TxConfirmation::simple(1, 0, 0, 0),
+                &mut output
+            ),
             Err(Error::OutputTooSmall)
         );
     }

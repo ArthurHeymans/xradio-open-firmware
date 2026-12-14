@@ -183,7 +183,7 @@ fn unmatched_input(current: u8, last: u8) -> OrdinaryTxPipeStatusInput {
     OrdinaryTxPipeStatusInput {
         pipe_active: true,
         expected_status: 0x11,
-        slot_state: 3,
+        slot_state: SlotState::Transmitted,
         global_busy: false,
         pipe_current: current,
         pipe_last: last,
@@ -201,29 +201,15 @@ fn matching_status_still_uses_the_vendor_plan() {
 }
 
 #[test]
-fn watchdog_timer_divider_samples_once_per_sixteen_passes() {
-    let mut countdown = 0;
-    let mut samples = 0;
-    for _ in 0..64 {
-        let (next, due) = advance_watchdog_timer_divider(countdown);
-        countdown = next;
-        samples += usize::from(due);
-    }
-    assert_eq!(samples, 4);
-    assert_eq!(countdown, 0);
-}
-
-#[test]
-fn pipe_watchdog_ignores_unprogrammed_or_idle_pipes() {
-    assert_eq!(plan_pipe_watchdog(false, true, 5), PipeWatchdogAction::Idle);
-    assert_eq!(plan_pipe_watchdog(true, false, 5), PipeWatchdogAction::Idle);
+fn pipe_watchdog_ignores_idle_pipes() {
+    assert_eq!(plan_pipe_watchdog(false, 5), PipeWatchdogAction::Idle);
 }
 
 #[test]
 fn stopping_a_ring_moves_both_cursors_past_the_armed_batch() {
     let pipes = programmed_pipes();
     let record = pipes.pipe(2);
-    record.state.set(1);
+    record.state.set(PipeState::Armed);
     record.last.set(3);
     let ring = record.hardware_ring(2).unwrap();
     let mut mmio = MockHw::new();
@@ -258,20 +244,14 @@ fn a_stuck_batch_retires_current_through_last_across_the_wrap() {
 fn pipe_watchdog_counts_down_then_nudges_then_expires() {
     // Arming reloads the counter to 5, so an armed pipe that never
     // completes walks 5 -> 3 healthy, 2 -> 1 nudging, then expires.
-    assert_eq!(plan_pipe_watchdog(true, true, 5), PipeWatchdogAction::Tick);
-    assert_eq!(plan_pipe_watchdog(true, true, 3), PipeWatchdogAction::Tick);
-    assert_eq!(plan_pipe_watchdog(true, true, 2), PipeWatchdogAction::Nudge);
-    assert_eq!(plan_pipe_watchdog(true, true, 1), PipeWatchdogAction::Nudge);
-    assert_eq!(
-        plan_pipe_watchdog(true, true, 0),
-        PipeWatchdogAction::Expired
-    );
+    assert_eq!(plan_pipe_watchdog(true, 5), PipeWatchdogAction::Tick);
+    assert_eq!(plan_pipe_watchdog(true, 3), PipeWatchdogAction::Tick);
+    assert_eq!(plan_pipe_watchdog(true, 2), PipeWatchdogAction::Nudge);
+    assert_eq!(plan_pipe_watchdog(true, 1), PipeWatchdogAction::Nudge);
+    assert_eq!(plan_pipe_watchdog(true, 0), PipeWatchdogAction::Expired);
     // The vendor read is signed, so an overshoot stays expired rather than
     // wrapping back into the healthy range.
-    assert_eq!(
-        plan_pipe_watchdog(true, true, -1),
-        PipeWatchdogAction::Expired
-    );
+    assert_eq!(plan_pipe_watchdog(true, -1), PipeWatchdogAction::Expired);
 }
 
 #[test]
@@ -292,12 +272,31 @@ fn hardware_ring_identity_is_exact_for_each_pipe() {
 
 #[test]
 fn success_marker_gate_ignores_slot_kind_but_not_its_own_conditions() {
-    assert!(success_marker_resets_backoff(1, 0xff, 0));
-    // Bit 4 (lifetime) is a different gate and must not block the reset.
-    assert!(success_marker_resets_backoff(1, 0xff, 1 << 4));
-    assert!(!success_marker_resets_backoff(0, 0xff, 0));
-    assert!(!success_marker_resets_backoff(1, 0x0c, 0));
-    assert!(!success_marker_resets_backoff(1, 0xff, 1 << 15));
+    let flags = TxFlags::default();
+    assert!(success_marker_resets_backoff(PipeState::Armed, 0xff, flags));
+    // The retry bit is a different gate and must not block the reset.
+    assert!(success_marker_resets_backoff(
+        PipeState::Armed,
+        0xff,
+        TxFlags {
+            retried: true,
+            ..flags
+        }
+    ));
+    assert!(!success_marker_resets_backoff(PipeState::Idle, 0xff, flags));
+    assert!(!success_marker_resets_backoff(
+        PipeState::Armed,
+        0x0c,
+        flags
+    ));
+    assert!(!success_marker_resets_backoff(
+        PipeState::Armed,
+        0xff,
+        TxFlags {
+            suppress_success_backoff: true,
+            ..flags
+        }
+    ));
 }
 
 #[test]
@@ -305,7 +304,7 @@ fn status_hook_reset_follows_the_completion_gates_only() {
     let input = OrdinaryTxPipeStatusInput {
         pipe_active: true,
         expected_status: 4,
-        slot_state: 3,
+        slot_state: SlotState::Transmitted,
         global_busy: false,
         pipe_current: 0,
         pipe_last: 0,
@@ -321,7 +320,7 @@ fn status_hook_reset_follows_the_completion_gates_only() {
             ..input
         },
         OrdinaryTxPipeStatusInput {
-            slot_state: 5,
+            slot_state: SlotState::StatusSeen,
             ..input
         },
         OrdinaryTxPipeStatusInput {
@@ -353,29 +352,35 @@ fn bounded_single_retry_counts_only_hardware_rearms() {
 #[test]
 fn single_probe_publication_preserves_vendor_trigger_and_go_order() {
     let mut mmio = MockHw::new();
-    let pipes = programmed_pipes();
+    let mac = MacTx::new();
+    let pipes = &mac.pipes;
+    for pipe in 0..4_u8 {
+        pipes.reset(
+            pipe,
+            0,
+            crate::platform::tx_ring_register(usize::from(pipe), 0) as u32,
+        );
+    }
     let hardware_ring = crate::platform::tx_ring_register(0, 0) as u32;
     let command = packet_ram::tx_command(0, 0) as u32;
-    // A host context no other test uses.
     let id = ContextId::host(29).unwrap();
-    let context = id.get();
+    let context = mac.context(id);
     context.payload_base.set(0x20);
     context.frame_kind.set(0xff);
     context.interface.set(0);
     context.access_category.set(0);
-    RETRY_RANDOM_STATE.set(1);
+    mac.retry_random.set(1);
     let low_mac = crate::mac::low_mac();
     let pas = low_mac.pas(0_usize);
     pas.contention_window[0].set(0);
     pas.packed_aifs.set(0x55);
     pas.txop_limit[1].set(64);
     low_mac.edca_slot_timing.set(0x44);
-    pipes.pipe(0).control.set(8);
-    pipes.active_tx.set(2);
+    mac.pipes.active_tx.set(2);
 
     let result = execute_single_probe_publication(
         &mut mmio,
-        &pipes,
+        &mac,
         SingleProbePublicationInput {
             pipe: 0,
             slot: 0,
@@ -391,12 +396,11 @@ fn single_probe_publication_preserves_vendor_trigger_and_go_order() {
     assert_eq!(mmio.get(PIPE_IRQ_TRIGGER), 1 << 25);
     assert_eq!(pipes.active_tx.get(), 3);
     let pipe = pipes.pipe(0);
-    assert_eq!(pipe.slot(0).state.get(), 1);
+    assert_eq!(pipe.slot(0).state.get(), SlotState::Published);
     assert_eq!(pipe.slot(0).duration.get(), 0x0010_0000);
     assert_eq!(mmio.get(hardware_ring), 0x0010_0000);
     assert_eq!((pipe.last.get(), pipe.current.get()), (0, 0));
-    assert_eq!(pipe.state.get(), 1);
-    assert_eq!(pipe.control.get(), 9);
+    assert_eq!(pipe.state.get(), PipeState::Armed);
     assert_eq!(pipe.watchdog.get(), PIPE_WATCHDOG_RELOAD);
     assert_eq!(mmio.get(hardware_ring + 0x14), 1);
 
@@ -420,16 +424,15 @@ fn staged_two_slot_batch_triggers_once_and_publishes_both_durations() {
     let record = pipes.pipe(pipe);
     record.slot(3).duration.set(0x1111);
     record.slot(0).duration.set(0x2222);
-    record.control.set(8);
     pipes.active_tx.set(4);
 
     assert!(finalize_staged_pipe(&mut mmio, &pipes, pipe, 3, 0));
 
     assert_eq!(mmio.get(PIPE_IRQ_TRIGGER), (1_u32 << pipe) << 25);
-    assert_eq!(record.slot(3).state.get(), 1);
-    assert_eq!(record.slot(0).state.get(), 1);
+    assert_eq!(record.slot(3).state.get(), SlotState::Published);
+    assert_eq!(record.slot(0).state.get(), SlotState::Published);
     assert_eq!(pipes.active_tx.get(), 6);
-    assert_eq!((record.state.get(), record.control.get()), (1, 9));
+    assert_eq!(record.state.get(), PipeState::Armed);
     assert_eq!(record.watchdog.get(), PIPE_WATCHDOG_RELOAD);
     assert_eq!(mmio.get(hardware_ring + 0x14), 1);
     let duration_writes = mmio.writes[..mmio.write_count]
@@ -442,8 +445,9 @@ fn staged_two_slot_batch_triggers_once_and_publishes_both_durations() {
 
 #[test]
 fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
+    let mac = MacTx::new();
     let id = ContextId::host(26).unwrap();
-    let context = id.get();
+    let context = mac.context(id);
     context.interface.set(0);
     context.access_category.set(0);
     context.payload_base.set(100);
@@ -457,7 +461,14 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
         (Protection::CtsToSelf, 0xff),
     ] {
         let mut mmio = MockHw::new();
-        let pipes = programmed_pipes();
+        for pipe in 0..4_u8 {
+            mac.pipes.reset(
+                pipe,
+                0,
+                crate::platform::tx_ring_register(usize::from(pipe), 0) as u32,
+            );
+        }
+        let pipes = &mac.pipes;
         let pipe = pipes.pipe(0);
         context.frame_kind.set(response);
         let data = SingleFramePasTiming {
@@ -473,7 +484,7 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
         pipe.slot(3).reserve(id, kind.expected_status());
         pipe.slot(3).prefix.set(Some(kind));
         pipe.slot(0).reserve(id, response);
-        execute_protected_publication(&mut mmio, &pipes, 0, 0, id);
+        execute_protected_publication(&mut mmio, &mac, 0, 0, id);
         assert_eq!((pipe.current.get(), pipe.last.get()), (3, 0));
         assert_eq!(pipes.active_tx.get(), 2);
         assert_eq!(pipe.slot(3).duration.get(), prefix.slot_duration());
@@ -496,7 +507,7 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
             mmio.get(packet_ram::tx_command(0, 3) as u32 + 4) & 0xff,
             if kind == Protection::Rts { 0x86 } else { 0 }
         );
-        assert_eq!(retire_command_slot(&pipes, 0, 3), None);
+        assert_eq!(retire_command_slot(pipes, 0, 3), None);
         assert_eq!(pipes.active_tx.get(), 1);
         assert_eq!(context.terminal_status.get(), STATUS_PENDING);
         // A data retry replays the borrowed prefix using the old FIFO entries.
@@ -504,7 +515,7 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
         let mut retry_mmio = MockHw::new();
         let cursor = 0x4000_ff0f;
         retry_mmio.set(ring.cursor_and_pending_mask(), cursor);
-        execute_protected_retry(&mut retry_mmio, &pipes, 0, id, 0x100, true);
+        execute_protected_retry(&mut retry_mmio, &mac, 0, id, 0x100, true);
         assert_eq!(retry_mmio.get(ring.cursor_and_pending_mask()), 0x5800_0006);
         assert_eq!(
             retry_mmio.get(PIPE_IRQ_PENDING),
@@ -524,17 +535,17 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
             // A failed RTS retries just that slot and leaves data accounting alone.
             let mut rts_mmio = MockHw::new();
             rts_mmio.set(ring.cursor_and_pending_mask(), 0x5800_000f);
-            execute_protected_retry(&mut rts_mmio, &pipes, 0, id, 0x100, true);
+            execute_protected_retry(&mut rts_mmio, &mac, 0, id, 0x100, true);
             assert_eq!(rts_mmio.get(ring.cursor_and_pending_mask()), 0x5800_0007);
             assert_eq!(rts_mmio.get(PIPE_IRQ_PENDING), 0_u32.wrapping_sub(0x101));
             assert_eq!(pipes.active_tx.get(), 2);
         }
-        assert_eq!(retire_command_slot(&pipes, 0, 3), None);
+        assert_eq!(retire_command_slot(pipes, 0, 3), None);
         pipe.current.set(0);
         if kind == Protection::CtsToSelf {
             let mut cck_mmio = MockHw::new();
             cck_mmio.set(ring.cursor_and_pending_mask(), cursor);
-            execute_protected_retry(&mut cck_mmio, &pipes, 0, id, 0x100, false);
+            execute_protected_retry(&mut cck_mmio, &mac, 0, id, 0x100, false);
             assert_eq!(cck_mmio.get(ring.cursor_and_pending_mask()), cursor & !1);
             assert_eq!(
                 cck_mmio.get(packet_ram::tx_command(0, 3) as u32 + 8),
@@ -543,10 +554,10 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
             assert_eq!(pipe.current.get(), 0);
             assert_eq!(pipes.active_tx.get(), 1);
         }
-        assert_eq!(retire_command_slot(&pipes, 0, 0), Some(id));
+        assert_eq!(retire_command_slot(pipes, 0, 0), Some(id));
         assert_eq!(pipes.active_tx.get(), 0);
-        assert_eq!(retire_command_slot(&pipes, 0, 3), None);
-        assert_eq!(retire_command_slot(&pipes, 0, 0), None);
+        assert_eq!(retire_command_slot(pipes, 0, 3), None);
+        assert_eq!(retire_command_slot(pipes, 0, 0), None);
         assert_eq!(pipes.active_tx.get(), 0);
     }
     context.protection.set(None);
@@ -554,7 +565,8 @@ fn protected_pair_wraps_arms_once_and_retires_only_one_context() {
 
 #[test]
 fn aggregates_omit_cts_but_never_discard_requested_rts() {
-    let context = ContextId::host(25).unwrap().get();
+    let contexts = Contexts::new();
+    let context = contexts.get(ContextId::host(25).unwrap());
     let data = SingleFramePasTiming {
         payload_base: 100,
         payload_extended: 110,
@@ -564,7 +576,11 @@ fn aggregates_omit_cts_but_never_discard_requested_rts() {
     };
     context.payload_base.set(data.payload_base);
     context.ack_duration.set(data.ack);
-    context.flags.set(0x8808);
+    context.flags.set(TxFlags {
+        two_stream: true,
+        suppress_success_backoff: true,
+        ..TxFlags::default()
+    });
     context.protection.set(Some(ProtectionTiming::compute(
         Protection::CtsToSelf,
         0,
@@ -572,14 +588,24 @@ fn aggregates_omit_cts_but_never_discard_requested_rts() {
         data,
     )));
     assert!(omit_aggregate_cts(context));
-    assert_eq!(context.flags.get(), 8);
+    assert_eq!(
+        context.flags.get(),
+        TxFlags {
+            two_stream: true,
+            ..TxFlags::default()
+        }
+    );
     assert_eq!(context.protection.get(), None);
     assert_eq!(context.total_airtime.get(), data.total_airtime);
-    context.flags.set(0xc08);
+    let rts_flags = TxFlags {
+        two_stream: true,
+        ..TxFlags::default()
+    };
+    context.flags.set(rts_flags);
     let rts = ProtectionTiming::compute(Protection::Rts, 6, 0x17, data);
     context.protection.set(Some(rts));
     assert!(!omit_aggregate_cts(context));
-    assert_eq!(context.flags.get(), 0xc08);
+    assert_eq!(context.flags.get(), rts_flags);
     assert_eq!(context.protection.get(), Some(rts));
     context.protection.set(None);
 }
@@ -599,7 +625,12 @@ fn staged_four_slot_batch_wraps_once_and_triggers_once() {
     assert!(finalize_staged_pipe(&mut mmio, &pipes, pipe, 2, 1));
 
     assert_eq!(mmio.get(PIPE_IRQ_TRIGGER), (1_u32 << pipe) << 25);
-    assert!(record.slots.iter().all(|slot| slot.state.get() == 1));
+    assert!(
+        record
+            .slots
+            .iter()
+            .all(|slot| slot.state.get() == SlotState::Published)
+    );
     assert_eq!(pipes.active_tx.get(), 11);
     assert_eq!(mmio.get(hardware_ring + 0x14), 1);
     let duration_writes = mmio.writes[..mmio.write_count]
@@ -615,7 +646,7 @@ fn ordinary_status_plan_marks_before_suppression_and_reuses_completion_helper_bo
     let input = OrdinaryTxPipeStatusInput {
         pipe_active: true,
         expected_status: 0x0b,
-        slot_state: 3,
+        slot_state: SlotState::Transmitted,
         global_busy: true,
         pipe_current: 1,
         pipe_last: 2,
@@ -670,7 +701,7 @@ fn fatal_postmortem_captures_pre_acknowledgement_ownership_state() {
     pipes.latched.set(2);
     pipes.current_pipe.set(1);
     pipes.current_slot.set(3);
-    pipes.busy.set(true);
+    pipes.begin_retry(0, 0);
     mmio.set(MAC_EVENT_READINESS, 0xffff_ffff);
     mmio.set(PIPE_IRQ_PENDING, 0x400);
     mmio.set(PIPE_IRQ_TRIGGER, 1 << 27);
@@ -732,6 +763,18 @@ fn pipe_service_plan_preserves_vendor_priority_and_acknowledgements() {
 }
 
 #[test]
+fn beacon_lease_is_exclusive_until_released() {
+    let engine = TxEngine::new();
+    let lease = engine.lease_beacon_buffer().expect("first lease");
+    assert!(engine.lease_beacon_buffer().is_none());
+    engine.release_beacon_buffer(lease);
+    let second = engine
+        .lease_beacon_buffer()
+        .expect("re-lease after release");
+    engine.release_beacon_buffer(second);
+}
+
+#[test]
 fn context_ids_split_host_and_internal_contexts() {
     let host = ContextId::host(HOST_CONTEXT_COUNT - 1).unwrap();
     assert!(host.is_host());
@@ -748,21 +791,43 @@ fn context_ids_split_host_and_internal_contexts() {
 
 #[test]
 fn single_frame_secondary_command_matches_vendor_qos_branch() {
+    let default = TxFlags::default();
     assert_eq!(
-        single_frame_secondary_command(0, 0x50, 0),
+        single_frame_secondary_command(default, 0x50, 0),
         0x2100_0000 | (packet_ram::duration_word(0) as u32 & 0x007f_ffff)
     );
     assert_eq!(
-        single_frame_secondary_command(0, 0x50, 1),
+        single_frame_secondary_command(default, 0x50, 1),
         0x2100_0000 | (packet_ram::duration_word(1) as u32 & 0x007f_ffff)
     );
-    assert_eq!(single_frame_secondary_command(1, 0x50, 0), 0x3200_0050);
+    assert_eq!(
+        single_frame_secondary_command(
+            TxFlags {
+                header_duration: true,
+                ..default
+            },
+            0x50,
+            0
+        ),
+        0x3200_0050
+    );
 }
 
 #[test]
 fn single_frame_pas_timing_distinguishes_probe_and_ack_classes() {
-    let probe = compute_single_frame_pas_timing(0x117, 0, 50, 0x1300, 0x2c, false)
-        .unwrap_or_else(|| panic!("missing probe timing"));
+    let probe = compute_single_frame_pas_timing(
+        0x117,
+        0,
+        50,
+        TxFlags {
+            multicast: true,
+            no_response: true,
+            ..TxFlags::default()
+        },
+        0x2c,
+        false,
+    )
+    .unwrap_or_else(|| panic!("missing probe timing"));
     assert_eq!(probe.frame_kind, 0xff);
     assert_eq!(probe.ack, 0);
     assert_ne!(probe.payload_base, 0);
@@ -772,8 +837,9 @@ fn single_frame_pas_timing_distinguishes_probe_and_ack_classes() {
         u32::from(probe.payload_base) * 0x8000
     );
 
-    let authentication = compute_single_frame_pas_timing(0x117, 0, 30, 0x0080_1000, 0x2c, false)
-        .unwrap_or_else(|| panic!("missing authentication timing"));
+    let authentication =
+        compute_single_frame_pas_timing(0x117, 0, 30, TxFlags::default(), 0x2c, false)
+            .unwrap_or_else(|| panic!("missing authentication timing"));
     assert_eq!(authentication.frame_kind, 0x11);
     assert_eq!(authentication.ack, 0x2c);
     assert_eq!(
@@ -788,21 +854,22 @@ fn single_frame_pas_timing_distinguishes_probe_and_ack_classes() {
 
 #[test]
 fn single_frame_slot_accepts_both_ack_and_no_ack_frame_kinds() {
+    let contexts = Contexts::new();
     let slot = Slot::new();
     let id = ContextId::host(28).unwrap();
     let other = ContextId::host(27).unwrap();
-    id.get().frame_kind.set(0xff);
+    contexts.get(id).frame_kind.set(0xff);
     slot.reserve(id, 0xff);
-    assert!(single_frame_slot_matches(&slot, id));
-    assert!(!single_frame_slot_matches(&slot, other));
-    id.get().frame_kind.set(0x11);
-    assert!(!single_frame_slot_matches(&slot, id));
+    assert!(single_frame_slot_matches(&contexts, &slot, id));
+    assert!(!single_frame_slot_matches(&contexts, &slot, other));
+    contexts.get(id).frame_kind.set(0x11);
+    assert!(!single_frame_slot_matches(&contexts, &slot, id));
     slot.reserve(id, 0x11);
-    assert!(single_frame_slot_matches(&slot, id));
+    assert!(single_frame_slot_matches(&contexts, &slot, id));
 }
 
 #[test]
-fn dot11_header_view_and_classification_make_split_boundaries_explicit() {
+fn dot11_header_layout_makes_descriptor_split_boundaries_explicit() {
     assert_eq!(core::mem::size_of::<Dot11FixedHeaderLayout>(), 24);
     assert_eq!(
         core::mem::offset_of!(Dot11FixedHeaderLayout, frame_control),
@@ -824,56 +891,6 @@ fn dot11_header_view_and_classification_make_split_boundaries_explicit() {
     assert_eq!(frame.address_2_halfword_unchecked(2), 0x0901_4ff6);
     assert_eq!(frame.sequence_control(), 0x0901_4ffe);
     assert_eq!(frame.field(24), 0x0901_5000);
-
-    assert_eq!(
-        classify_dot11_header(0x0008, false),
-        Dot11HeaderShape {
-            length: 24,
-            qos_data: false
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0088, false),
-        Dot11HeaderShape {
-            length: 26,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x8088, false),
-        Dot11HeaderShape {
-            length: 30,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0308, false),
-        Dot11HeaderShape {
-            length: 30,
-            qos_data: false
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0388, false),
-        Dot11HeaderShape {
-            length: 32,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x8388, false),
-        Dot11HeaderShape {
-            length: 36,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0088, true),
-        Dot11HeaderShape {
-            length: 24,
-            qos_data: false
-        }
-    );
 }
 
 #[test]
@@ -902,69 +919,8 @@ fn tx_frame_validation_rejects_short_frames_aliases_and_range_ends() {
 }
 
 #[test]
-fn dot11_header_shapes_keep_software_parsing_separate_from_descriptor_split() {
-    assert_eq!(core::mem::size_of::<Dot11FixedHeaderLayout>(), 24);
-    let frame = TxFrameAddress::new(0x0901_4fe8);
-    assert_eq!(frame.frame_control(), 0x0901_4fe8);
-    assert_eq!(frame.address_1(), 0x0901_4fec);
-    assert_eq!(frame.address_2_byte_unchecked(0), 0x0901_4ff2);
-    assert_eq!(frame.sequence_control(), 0x0901_4ffe);
-    assert_eq!(frame.field(24), 0x0901_5000);
-
-    assert_eq!(
-        classify_dot11_header(0x0008, false),
-        Dot11HeaderShape {
-            length: 24,
-            qos_data: false
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0308, false),
-        Dot11HeaderShape {
-            length: 30,
-            qos_data: false
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0088, false),
-        Dot11HeaderShape {
-            length: 26,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x8088, false),
-        Dot11HeaderShape {
-            length: 30,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0388, false),
-        Dot11HeaderShape {
-            length: 32,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x8388, false),
-        Dot11HeaderShape {
-            length: 36,
-            qos_data: true
-        }
-    );
-    assert_eq!(
-        classify_dot11_header(0x0088, true),
-        Dot11HeaderShape {
-            length: 24,
-            qos_data: false
-        }
-    );
-}
-
-#[test]
 fn phy_rate_words_match_legacy_and_ht_classes() {
-    let legacy = build_phy_rate_words(0, 2, 0, 3, 5);
+    let legacy = build_phy_rate_words(0, 2, TxFlags::default(), 3, 5);
     assert_eq!(
         legacy,
         PhyRateWords {
@@ -974,7 +930,17 @@ fn phy_rate_words_match_legacy_and_ht_classes() {
     );
     assert_eq!(finalize_phy_control(legacy, 0, 100), 2);
 
-    let ht_mixed = build_phy_rate_words(14, 0, 0x28, 3, 7);
+    let ht_mixed = build_phy_rate_words(
+        14,
+        0,
+        TxFlags {
+            aggregate: true,
+            two_stream: true,
+            ..TxFlags::default()
+        },
+        3,
+        7,
+    );
     assert_eq!(
         ht_mixed,
         PhyRateWords {
@@ -984,7 +950,16 @@ fn phy_rate_words_match_legacy_and_ht_classes() {
     );
     assert_eq!(finalize_phy_control(ht_mixed, 14, 100), 0x0006_c006);
 
-    let ht_greenfield = build_phy_rate_words(14, 0, 0x20, 3, 7);
+    let ht_greenfield = build_phy_rate_words(
+        14,
+        0,
+        TxFlags {
+            aggregate: true,
+            ..TxFlags::default()
+        },
+        3,
+        7,
+    );
     assert_eq!(finalize_phy_control(ht_greenfield, 14, 100), 6);
 }
 
@@ -1060,30 +1035,27 @@ fn bounded_completion_queue_wraps_fifo_and_enforces_capacity() {
 
 #[test]
 fn multi_pipe_publish_preserves_in_progress_phy_transition() {
+    use crate::phy::PhyRetainedState;
     // Sequence: publish A -> start A -> publish B -> finish A -> start B.
-    let mut global_state = 2_u8;
+    let mut global_state = PhyRetainedState::Off;
 
-    // publish A: command 1 moves global/seq to 3.
+    // publish A: command 1 moves global/seq to Idle.
     global_state = next_phy_operation_1_state(global_state);
-    let mut phy_operation = global_state;
-    assert_eq!((global_state, phy_operation), (3, 3));
+    assert_eq!(global_state, PhyRetainedState::Idle);
 
-    // start A: command 2 programs TX PHY and moves global/seq to 4.
-    assert_eq!(phy_operation, 3);
-    global_state = 4;
+    // start A: command 2 programs TX PHY and moves global/seq to Programmed.
+    global_state = PhyRetainedState::Programmed;
 
-    // publish B while A is in flight: must NOT overwrite state 4 back to 3.
+    // publish B while A is in flight: must NOT overwrite Programmed back to Idle.
     global_state = next_phy_operation_1_state(global_state);
-    phy_operation = global_state;
-    assert_eq!((global_state, phy_operation), (4, 4));
+    assert_eq!(global_state, PhyRetainedState::Programmed);
 
-    // finish A: sees seq == 4, runs command 3 (global 4 -> 5), seq -> 2.
-    assert_eq!(phy_operation, 4);
-    assert_eq!(global_state, 4);
-    global_state = 5;
-    phy_operation = 2;
+    // finish A: runs command 3 and moves to Locked.
+    global_state = PhyRetainedState::Locked;
 
-    // start B (and any subsequent publish): stays locked at state 5.
-    assert_ne!(phy_operation, 3);
-    assert_eq!(next_phy_operation_1_state(global_state), 5);
+    // start B (and any subsequent publish): stays locked.
+    assert_eq!(
+        next_phy_operation_1_state(global_state),
+        PhyRetainedState::Locked
+    );
 }

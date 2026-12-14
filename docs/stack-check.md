@@ -6,16 +6,7 @@ The firmware runs on 8 KiB of mode stacks in DTCM. `cargo xtask check` cross-bui
 
 The check is a regression test, not a proof of the maximum stack use on every hardware path.
 
-## Result
-
-| Entry point | Includes | Bytes |
-|---|---|---:|
-| `kmain` | The main loop | 6,160 |
-| `_irq_handler` | The entry assembly's 24-byte register save | 48 |
-| `xr819_exception_terminal` | The entry assembly's 56-byte register save | 232 |
-{: .compact}
-
-Figures for the release runtime of November 2026; run `cargo xtask check` for the current build. They agree with an independent LLVM-based estimate.
+`cargo xtask check` prints the current figure and limit for each entry point (`kmain`, `_irq_handler` and `xr819_exception_terminal`). It agrees with an independent LLVM-based estimate.
 
 ## Method
 
