@@ -1151,6 +1151,7 @@ fn started_at(rx_tsf: u32) -> u32 {
 }
 
 #[inline(never)]
+#[optimize(speed)]
 fn claim_frame(
     fifo: &mut Fifo,
     if_id: u8,
@@ -1456,6 +1457,7 @@ fn claim_frame(
 
 /// Publish a claimed (and, if protected, decrypted) frame to the host, or
 /// hand it to its BlockAck session.
+#[optimize(speed)]
 fn deliver(
     fifo: &mut Fifo,
     mut sessions: Option<&mut RxBlockAck<PendingIndication>>,
