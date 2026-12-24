@@ -95,8 +95,8 @@ pub fn compute_single_frame_pas_timing(
 ) -> Option<SingleFramePasTiming> {
     let stream = flags.two_stream;
     let payload_length = frame_length.wrapping_add(4);
-    let payload_base = crate::mac::base_airtime(phy_config, rate, payload_length, stream);
-    let payload_extended = crate::mac::extended_airtime(phy_config, rate, payload_length, stream);
+    let (payload_base, payload_extended) =
+        crate::mac::airtimes(phy_config, rate, payload_length, stream);
     let (ack, frame_kind) = if flags.no_response {
         (0, 0xff)
     } else if flags.expects_block_ack {

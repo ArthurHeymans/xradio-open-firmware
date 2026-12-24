@@ -82,11 +82,12 @@ impl ProtectionTiming {
         } else {
             0
         };
+        let (base, extended) = crate::mac::airtimes(config, rate, length, true);
         Self {
             kind,
             rate,
-            base: crate::mac::base_airtime(config, rate, length, true),
-            extended: crate::mac::extended_airtime(config, rate, length, true),
+            base,
+            extended,
             cts,
             nav: data
                 .payload_extended
