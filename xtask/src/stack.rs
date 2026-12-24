@@ -32,16 +32,11 @@ fn stack_sizes(bytes: &[u8]) -> Result<Map<u32>> {
     Ok(frames)
 }
 
-/// The only reachable functions in the release ELF lacking compiler frame sizes are two
-/// assembly division helpers. Verify their entire Thumb body except the BL displacement
+/// The only reachable function in the release ELF lacking a compiler frame size is the
+/// assembly 64-bit division helper. Verify its entire Thumb body except the BL displacement
 /// (the decoder follows that call below). A changed implementation needs a fresh audit.
 fn assembly_frame(name: &str, bytes: &[u8]) -> Result<u32> {
     let (prefix, suffix, size): (&[u8], &[u8], u32) = match name {
-        "__aeabi_uidivmod" => (
-            &[0x00, 0xb5, 0x81, 0xb0, 0x6a, 0x46],
-            &[0, 0x99, 1, 0xb0, 0, 0xbd],
-            8,
-        ),
         "__aeabi_uldivmod" => (
             &[0x10, 0xb5, 0x84, 0xb0, 2, 0xac, 0, 0x94],
             &[2, 0x9a, 3, 0x9b, 4, 0xb0, 0x10, 0xbd],
