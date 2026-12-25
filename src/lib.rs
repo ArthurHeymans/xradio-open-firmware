@@ -58,6 +58,8 @@ pub mod platform;
 pub mod power_save;
 pub mod radio;
 pub mod rate_policy;
+#[cfg(target_arch = "arm")]
+mod runtime;
 pub mod rx_ba;
 pub(crate) mod rx_model;
 pub mod rx_reorder;

@@ -17,7 +17,7 @@ The checker instead reads the ELF with `object` and decodes direct calls with `u
 - It follows the `$a`, `$t` and `$d` mapping symbols, so literal pools are not decoded as instructions.
 - It sums frames along direct call paths. A direct tail branch to another function conservatively keeps the caller's frame.
 - A direct call cycle, a call through a register, an unresolved target or a missing frame size fails the check.
-- Two assembly division helpers have no LLVM frame record. The checker recognizes their audited bodies and accounts for their register saves and local allocation.
+- The assembly 64-bit division helper has no LLVM frame record. The checker recognizes its audited body and accounts for its register saves and local allocation.
 
 ## Limits
 
