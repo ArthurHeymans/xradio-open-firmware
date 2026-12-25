@@ -200,6 +200,7 @@ impl HostTxDriver {
     /// Encrypt admitted frames in admission order and queue them as pending:
     /// collect the frame the engine finished, start the next. Returns while
     /// the engine works on a frame or is busy with RX.
+    #[optimize(speed)]
     pub fn seal(&mut self, crypto: &mut Crypto, engine: &tx::TxEngine) {
         loop {
             if let Some((index, job)) = self.sealing.take() {
@@ -273,6 +274,7 @@ impl HostTxDriver {
     /// # Safety
     /// This driver must be the sole class-0 owner of pending/PAS/scheduler and
     /// MAC-event mutation.
+    #[optimize(speed)]
     pub fn service(
         &mut self,
         engine: &mut tx::TxEngine,
@@ -485,6 +487,7 @@ impl HostTxDriver {
     // Positions index the plan, the reserved members and the published
     // members together; iterator chains here cost `kmain` stack.
     #[allow(clippy::needless_range_loop)]
+    #[optimize(speed)]
     fn publish_ready_batch(&mut self, engine: &mut tx::TxEngine, owners: tx::Class0RuntimeOwners) {
         // Context indices are reusable storage, not transmission order: walk
         // the PAS ring so the head and every batch member keep FIFO order.
@@ -734,6 +737,7 @@ impl HostTxDriver {
 
     /// Publish the head of the queue and the frames after it as one A-MPDU
     /// when its TID has a BlockAck session. Returns whether it did.
+    #[optimize(speed)]
     fn publish_aggregate(
         &mut self,
         engine: &mut tx::TxEngine,

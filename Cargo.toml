@@ -59,5 +59,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 [profile.release]
 codegen-units = 1
 lto = true
+# For size, to fit the 128 KiB ITCM. The functions where speed measured faster on
+# the board are marked `#[optimize(speed)]`.
 opt-level = "s"
 panic = "abort"

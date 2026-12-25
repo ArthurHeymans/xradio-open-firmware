@@ -140,6 +140,7 @@ impl Firmware {
     }
 
     /// Changes whenever a pass makes progress.
+    #[optimize(speed)]
     fn activity(&self) -> Activity {
         let own = u32::from(self.pending_scan_completion.is_some())
             | u32::from(self.pending_indications.join_complete.is_some()) << 1
@@ -209,6 +210,7 @@ impl Firmware {
             && self.beacons.signal.unreported().is_none()
     }
 
+    #[optimize(speed)]
     fn pass(&mut self) {
         self.now = crate::platform::timer_now();
         let _ = service_masked_packet_dma_interrupt();
