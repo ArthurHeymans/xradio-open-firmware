@@ -279,16 +279,20 @@ pub fn base_airtime(cfg: u16, rate: u8, length: u16, stream: bool) -> u16 {
 }
 
 pub fn extended_airtime(cfg: u16, rate: u8, length: u16, stream: bool) -> u16 {
-    let class = rate_phy_class(cfg, rate, stream);
-    let mut value = u32::from(base_airtime(cfg, rate, length, stream));
-    value += if cfg & 0x40 != 0 {
+    airtimes(cfg, rate, length, stream).1
+}
+
+/// A frame's base and extended airtime, for one division.
+pub fn airtimes(cfg: u16, rate: u8, length: u16, stream: bool) -> (u16, u16) {
+    let base = base_airtime(cfg, rate, length, stream);
+    let extension = if cfg & 0x40 != 0 {
         0x20
-    } else if cfg & 0x10 != 0 && class < 3 {
+    } else if cfg & 0x10 != 0 && rate_phy_class(cfg, rate, stream) < 3 {
         0x0a
     } else {
         0x10
     };
-    value as u16
+    (base, base.wrapping_add(extension))
 }
 
 pub fn ofdm_duration(rate: u8, length: u16) -> u16 {
