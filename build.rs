@@ -56,7 +56,7 @@ fn main() {
         .expect("fixed CCMP known-answer generation");
     output[50..58].copy_from_slice(&tag);
 
-    let matrix_lengths = [1_usize, 15, 16, 17, 1506];
+    let matrix_lengths = [1_usize, 8, 9, 15, 16, 17, 1506];
     let mut matrix_checksums = Vec::new();
     let mut matrix_mics = Vec::new();
     for length in matrix_lengths {
@@ -96,8 +96,8 @@ fn main() {
         rust_array("HARDWARE_KAT_PN", &pn),
         rust_array("HARDWARE_KAT_INPUT", &input),
         rust_array("HARDWARE_KAT_EXPECTED", &output),
-        format!("pub const HARDWARE_KAT_MATRIX_LENGTHS: [usize; 5] = [{lengths}];\n"),
-        format!("pub const HARDWARE_KAT_MATRIX_CHECKSUMS: [u32; 5] = [{checksums}];\n"),
+        format!("pub const HARDWARE_KAT_MATRIX_LENGTHS: &[usize] = &[{lengths}];\n"),
+        format!("pub const HARDWARE_KAT_MATRIX_CHECKSUMS: &[u32] = &[{checksums}];\n"),
         rust_array("HARDWARE_KAT_MATRIX_MICS", &matrix_mics),
     ]
     .concat();

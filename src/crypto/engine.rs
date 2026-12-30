@@ -23,13 +23,14 @@ pub(super) struct Transfer<'a> {
 }
 
 impl Transfer<'_> {
-    /// The payload between the CCMP header and the MIC.
+    /// The payload between the CCMP header and the MIC. An empty one is
+    /// refused: the hardware engine would not check or write its MIC.
     fn payload(&self, frame_len: usize) -> Result<core::ops::Range<usize>, CcmpError> {
         let start = self.header + CCMP_HEADER_LEN;
         let end = frame_len
             .checked_sub(CCMP_MIC_LEN)
             .ok_or(CcmpError::MalformedFrame)?;
-        if end < start {
+        if end <= start {
             return Err(CcmpError::MalformedFrame);
         }
         Ok(start..end)
@@ -113,7 +114,7 @@ register_map_mmio32! {
 }
 
 #[cfg(target_arch = "arm")]
-use crate::init_data::ENGINE_MODE1_INIT as MODE1_INIT_PAYLOAD;
+use super::microcode::PROGRAM;
 
 /// A transfer gives up after 50 ms.
 #[cfg(target_arch = "arm")]
@@ -186,8 +187,7 @@ impl Engine {
         }
     }
 
-    /// Upload the engine's program. `docs/reference/aes-microcode.md` describes
-    /// its instruction set.
+    /// Upload and start the engine's program.
     pub fn initialize(&mut self) -> Result<(), CcmpError> {
         self.loaded_key = None;
         let registers = self.registers();
@@ -195,16 +195,16 @@ impl Engine {
         self.wait_status(|status| status & (1 << 12) == 0)?;
         registers
             .init_port()
-            .set(0x8000_0000 | u32::from(MODE1_INIT_PAYLOAD[0]));
-        for byte in &MODE1_INIT_PAYLOAD[1..] {
+            .set(0x8000_0000 | u32::from(PROGRAM[0]));
+        for byte in &PROGRAM[1..] {
             registers.init_port().set(u32::from(*byte));
         }
         registers.command_status().set(0x9000);
         self.wait_status(|status| status & (1 << 12) == 0)
     }
 
-    pub fn init_payload_checksum() -> u32 {
-        MODE1_INIT_PAYLOAD.iter().fold(0_u32, |value, byte| {
+    pub fn program_checksum() -> u32 {
+        PROGRAM.iter().fold(0_u32, |value, byte| {
             value.rotate_left(5).wrapping_add(u32::from(*byte))
         })
     }
@@ -231,6 +231,8 @@ impl Engine {
         trace: &mut impl FnMut(usize, u32),
     ) -> Result<(), CcmpError> {
         debug_assert!(self.running.is_none());
+        self.irqs = 0;
+        self.completion_status = 0;
         let payload = transfer.payload(frame.len())?;
         let payload_length = payload.len();
         let payload_address =
@@ -284,8 +286,6 @@ impl Engine {
             trace(15, registers.destination().get());
             trace(16, registers.length().get());
         }
-        self.irqs = 0;
-        self.completion_status = 0;
         let _ = crate::interrupts::take_and_rearm(IRQ18 | IRQ20);
         crate::hif::drain_write_buffer();
         self.wait_status(|status| status & (1 << 12) == 0)?;

@@ -2,7 +2,7 @@
 title: CCMP encryption
 description: One CCMP transfer through the XR819 AES engine, step by step.
 ---
-The [AES engine](aes.html) encrypts transmitted frames and decrypts received frames, both in place: only the payload between the CCMP header and the MIC changes, and a received frame reaches the host with its CCMP header and MIC still in it. One transfer at a time runs device-wide.
+The [AES engine](aes.html) encrypts transmitted frames and decrypts received frames, both in place: the payload between the CCMP header and the MIC changes, and decryption may also overwrite MIC bytes up to the end of the last 16-byte block. A received frame reaches the host with its CCMP header and the MIC's space still in it. One transfer at a time runs device-wide.
 
 ## Sequence
 

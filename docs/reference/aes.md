@@ -57,10 +57,8 @@ The firmware accepts IRQ 18 or IRQ 20 as completion; both directions have been s
 
 Right after the host handshake the firmware initializes the engine and checks it:
 
-1. Write `COMMAND_STATUS = 0` and wait for `BUSY` to clear.
-2. Upload the 430-byte [microprogram](aes-microcode.html#loading-and-starting) to `INIT_PORT`, one byte per 32-bit write, with bit 31 set on the first.
-3. Write `COMMAND_STATUS = 0x9000` and wait for `BUSY` to clear.
-4. Run a fixed frame through CCMP in HIF output buffer 0 and compare the result with one computed at build time.
+1. [Upload and start the microprogram](aes-microcode.html#loading-and-starting), waiting for `BUSY` to clear before and after.
+2. Run a fixed frame and seven payload lengths through CCMP in HIF input buffer 0 and compare the results with ones computed at build time. Decrypt each length, also with the first and the last MIC byte changed.
 
 The result word is 1 on success, or `0xe0xx` naming the failed step.
 

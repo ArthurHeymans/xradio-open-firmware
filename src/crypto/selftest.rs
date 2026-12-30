@@ -19,6 +19,11 @@ fn checksum(bytes: &[u8]) -> u32 {
     })
 }
 
+/// The matrix payloads, as `build.rs` makes them.
+fn pattern(index: usize) -> u8 {
+    (index as u8).wrapping_mul(17).wrapping_add(3)
+}
+
 /// Run `frame` through the engine and wait, recording the trace points.
 fn run(
     engine: &mut Engine,
@@ -43,12 +48,14 @@ fn run(
         }
     };
     engine.start_traced(frame, &transfer, &mut trace)?;
-    engine.wait()
+    let outcome = engine.wait();
+    record[2] |= engine.irqs();
+    outcome
 }
 
 impl Crypto {
-    /// Encrypt the fixed vector and a matrix of payload lengths, then
-    /// decrypt the vector and a corrupted copy, all in HIF input buffer 0.
+    /// Encrypt the fixed vector, then encrypt and decrypt a matrix of payload
+    /// lengths, also with corrupted MICs, all in HIF input buffer 0.
     ///
     /// # Safety
     /// Startup only: nothing else may use HIF input buffer 0 yet.
@@ -61,7 +68,13 @@ impl Crypto {
         };
         let mut record = [0_u32; 22];
         record[0] = MAGIC;
+        let started = crate::platform::timer_now();
         record[1] = self.self_test_on(&mut record, scratch);
+        // The last transfer's status, zero if it did not complete, and the
+        // time of the whole test.
+        record[3] = self.engine.completion_status();
+        record[4] = crate::platform::timer_now().wrapping_sub(started);
+        record[18] = self.engine.status();
         scratch.fill(0);
         self.self_test = record;
     }
@@ -69,13 +82,10 @@ impl Crypto {
     /// Returns the result word: 1 passed, `0xe0xx` failed at some step.
     fn self_test_on(&mut self, record: &mut [u32; 22], scratch: &mut [u8]) -> u32 {
         let engine = &mut self.engine;
-        let started = crate::platform::timer_now();
         record[7] = engine.status();
-        record[17] = Engine::init_payload_checksum();
-        let elapsed = || crate::platform::timer_now().wrapping_sub(started);
+        record[17] = Engine::program_checksum();
         if engine.initialize().is_err() {
             record[8] = engine.status();
-            record[4] = elapsed();
             return 0xe005;
         }
         record[8] = engine.status();
@@ -84,10 +94,6 @@ impl Crypto {
         let frame = &mut scratch[..HARDWARE_KAT_INPUT.len()];
         frame.copy_from_slice(&HARDWARE_KAT_INPUT);
         let operation = run(engine, record, frame, false);
-        record[4] = elapsed();
-        record[2] = engine.irqs();
-        record[3] = engine.completion_status();
-        record[18] = engine.status();
         let mismatch = HARDWARE_KAT_EXPECTED
             .iter()
             .zip(frame.iter())
@@ -108,56 +114,73 @@ impl Crypto {
         }
 
         // Payload lengths around the AES block size and the longest frame.
+        // Each is sealed, then opened as it is or with the MIC's last or
+        // first byte changed: the engine checks a MIC that straddles two
+        // blocks in two parts.
         for (case, payload_length) in HARDWARE_KAT_MATRIX_LENGTHS.iter().copied().enumerate() {
-            let frame = &mut scratch[..26 + CCMP_HEADER_LEN + payload_length + CCMP_MIC_LEN];
-            frame[..34].copy_from_slice(&HARDWARE_KAT_INPUT[..34]);
-            for (index, byte) in frame[34..34 + payload_length].iter_mut().enumerate() {
-                *byte = (index as u8).wrapping_mul(17).wrapping_add(3);
-            }
-            frame[34 + payload_length..].fill(0);
-            let operation = run(engine, record, frame, false);
-            record[2] |= engine.irqs();
-            let actual = checksum(frame);
-            let mic = &frame[34 + payload_length..];
-            if operation.is_err()
-                || actual != HARDWARE_KAT_MATRIX_CHECKSUMS[case]
-                || mic != &HARDWARE_KAT_MATRIX_MICS[case * 8..case * 8 + 8]
-            {
-                record[5] = HARDWARE_KAT_MATRIX_CHECKSUMS[case];
-                record[6] = actual;
+            let mic = 34 + payload_length;
+            let frame = &mut scratch[..mic + CCMP_MIC_LEN];
+            for corrupt in [Some(mic + CCMP_MIC_LEN - 1), Some(mic), None] {
+                frame[..34].copy_from_slice(&HARDWARE_KAT_INPUT[..34]);
+                for (index, byte) in frame[34..mic].iter_mut().enumerate() {
+                    *byte = pattern(index);
+                }
+                frame[mic..].fill(0);
                 record[20] = payload_length as u32;
-                return if operation == Err(CcmpError::MalformedFrame) {
-                    0xe004
-                } else {
-                    0xe006
+                let sealed = run(engine, record, frame, false);
+                record[5] = HARDWARE_KAT_MATRIX_CHECKSUMS[case];
+                record[6] = checksum(frame);
+                if sealed.is_err()
+                    || record[6] != record[5]
+                    || frame[mic..] != HARDWARE_KAT_MATRIX_MICS[case * 8..case * 8 + 8]
+                {
+                    return if sealed == Err(CcmpError::MalformedFrame) {
+                        0xe004
+                    } else {
+                        0xe006
+                    };
+                }
+                if let Some(byte) = corrupt {
+                    frame[byte] ^= 1;
+                }
+                record[5] = corrupt.map_or(0, |byte| byte as u32);
+                let opened = run(engine, record, frame, true);
+                let passed = match corrupt {
+                    Some(_) => opened == Err(CcmpError::Authentication),
+                    None => {
+                        opened.is_ok()
+                            && frame[34..mic]
+                                .iter()
+                                .enumerate()
+                                .all(|(index, byte)| *byte == pattern(index))
+                    }
                 };
+                if !passed {
+                    return 0xe007;
+                }
             }
             record[19] = (case + 1) as u32;
         }
 
-        // Decryption, then a corrupted MIC that must fail.
-        let frame = &mut scratch[..HARDWARE_KAT_EXPECTED.len()];
-        frame.copy_from_slice(&HARDWARE_KAT_EXPECTED);
-        let operation = run(engine, record, frame, true);
-        record[2] |= engine.irqs();
-        let plaintext = header_length(u16::from_le_bytes([frame[0], frame[1]])) + CCMP_HEADER_LEN
-            ..frame.len() - CCMP_MIC_LEN;
-        if operation.is_err() || frame[plaintext.clone()] != HARDWARE_KAT_INPUT[plaintext] {
-            record[20] = 1;
-            return 0xe007;
+        // Openings back to back: a failed one must not affect the next.
+        for corrupt in [true, true, false] {
+            let frame = &mut scratch[..HARDWARE_KAT_EXPECTED.len()];
+            frame.copy_from_slice(&HARDWARE_KAT_EXPECTED);
+            let mic = frame.len() - CCMP_MIC_LEN;
+            frame[mic] ^= u8::from(corrupt);
+            record[20] = (mic - 34) as u32;
+            record[5] = if corrupt { mic as u32 } else { 0 };
+            let opened = run(engine, record, frame, true);
+            let passed = if corrupt {
+                opened == Err(CcmpError::Authentication)
+            } else {
+                opened.is_ok() && frame[34..mic] == HARDWARE_KAT_INPUT[34..mic]
+            };
+            if !passed {
+                return 0xe007;
+            }
         }
-        record[19] = 6;
-        frame.copy_from_slice(&HARDWARE_KAT_EXPECTED);
-        let last = frame.len() - 1;
-        frame[last] ^= 1;
-        if run(engine, record, frame, true) != Err(CcmpError::Authentication) {
-            record[20] = 2;
-            return 0xe007;
-        }
-        record[19] = 7;
-        record[3] = engine.completion_status();
-        record[18] = engine.status();
-        record[4] = elapsed();
+        record[19] += 1;
         1
     }
 
