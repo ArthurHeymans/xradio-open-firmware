@@ -28,7 +28,7 @@ xr819 = []
 
 [dependencies]
 critical-section = { version = "1.2", features = ["restore-state-bool"] }
-tock-registers = "0.11"
+tock-registers = "0.12"
 zerocopy = { version = "0.8", features = ["derive"] }
 
 [target.'cfg(target_arch = "arm")'.dependencies]
