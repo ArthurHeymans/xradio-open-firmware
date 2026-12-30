@@ -179,7 +179,7 @@ After `0b` or `0c`, clocks and routes may change at once. Streams that had to wa
 
 | Program | Size | Purpose |
 |---|---|---|
-| This firmware's | under 512 bytes | CCMP. [`src/crypto/microcode.rs`](https://github.com/ArthurHeymans/xradio-open-firmware/blob/main/src/crypto/microcode.rs) holds the source, assembled at compile time. |
+| This firmware's | 480 bytes | CCMP. [`src/crypto/microcode.rs`](https://github.com/ArthurHeymans/xradio-open-firmware/blob/main/src/crypto/microcode.rs) holds the source, assembled at compile time. |
 | Vendor AES | 430 bytes | CCMP, and CMAC for protected management frames |
 | Vendor SMS4 | 330 bytes | WAPI |
 

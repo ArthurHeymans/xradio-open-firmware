@@ -227,7 +227,7 @@ const SOURCE: &[Op] = &[
         BusCipher(A::Zero, B::Zero), Bank(Reg::S, Load::Y), Clock(S), CipherDone, Wait,
 
     At(Label::Block),
-        Command, And(2), IfZero(Label::Data), Nop,
+        Command, And(2), IfZero(Label::Data),
         // Associated data, already padded.
         Bus(A::In, B::Bank), Bank(Reg::S, Load::X), Clock(S),
         Fifo(Fifo::In), Call(Label::Pass), Fifo(Fifo::Off), Nop, Nop,
@@ -240,14 +240,14 @@ const SOURCE: &[Op] = &[
         Call(Label::Encrypt),
         Bus(A::Zero, B::Bank), Bank(Reg::S, Load::Hold), LoadR(Load::X), Clock(R | S),
         Call(Label::Pass),
-        Command, And(8), IfZero(Label::Whole), Nop, Call(Label::Last),
+        Command, And(8), IfZero(Label::Whole), Call(Label::Last),
     At(Label::Whole),
-        Command, And(1), IfZero(Label::Open), Nop,
+        Command, And(1), IfZero(Label::Open),
         // Out: IN ^ keystream. R = MAC ^ IN.
         BusCipher(A::R, B::In), Bank(Reg::W, Load::Y), LoadR(Load::X), Clock(R),
         Fifo(Fifo::InOut), Call(Label::Result), Fifo(Fifo::Off),
         Bus(A::R, B::Zero), LoadR(Load::Hold), Clock(R | K), Call(Label::Encrypt),
-        Command, And(1), IfNotZero(Label::Next), Nop,
+        Command, And(1), IfNotZero(Label::Next),
     At(Label::Open),
         // Out and S: IN ^ keystream.
         BusCipher(A::Zero, B::In), Bank(Reg::W, Load::Y), Clock(S),
@@ -262,7 +262,7 @@ const SOURCE: &[Op] = &[
 
     // What of the MIC did not fit beside the last block.
     At(Label::Finish),
-        Command, And(1), IfZero(Label::FinishOpen), Nop,
+        Command, And(1), IfZero(Label::FinishOpen),
         Bus(A::R, B::Zero), LoadR(Load::Hold), Clock(R), Counter, Or(8), SetTail,
         Fifo(Fifo::Out), Call(Label::Pass), Fifo(Fifo::Off), Set(0), SetTail, SetStatus, Wait,
     At(Label::FinishOpen), Call(Label::OpenTag),
@@ -272,7 +272,7 @@ const SOURCE: &[Op] = &[
     // R and S = MAC, and the keystream is on its way.
     At(Label::Last),
         Set(0), SetCounter, Length, SubtractFromCounter, Counter, SetTail,
-        Command, And(1), IfZero(Label::LastOpen), Nop,
+        Command, And(1), IfZero(Label::LastOpen),
         // S = ciphertext, R = MAC ^ plaintext with the MAC's own tail.
         Set(2), SetFill,
         BusCipher(A::R, B::In), Bank(Reg::S, Load::Y), LoadR(Load::X), Clock(R | S),
@@ -290,7 +290,7 @@ const SOURCE: &[Op] = &[
         Bus(A::Zero, B::Bank), Bank(Reg::S, Load::Hold), LoadR(Load::Hold), Clock(R | S),
         Set(1), SetFill, Counter, SetTail,
         Fifo(Fifo::Out), Call(Label::Pass), Fifo(Fifo::Off), Set(0), SetTail, SetFill,
-        Counter, And(8), IfNotZero(Label::SealDone), Nop, Set(8), SetStatus, Wait,
+        Counter, And(8), IfNotZero(Label::SealDone), Set(8), SetStatus, Wait,
     At(Label::SealDone), Set(0), SetStatus, Wait,
 
     // S = keystream without its tail, then plaintext and the MIC's start.
@@ -314,8 +314,8 @@ const SOURCE: &[Op] = &[
         // R = MAC ^ W: zero where the received MIC is right.
         Bus(A::R, B::Bank), Bank(Reg::W, Load::Hold), LoadR(Load::X), Clock(R | W),
         Call(Label::Pass),
-        Counter, And(8), IfNotZero(Label::ShortTag), Nop,
-        Length, IfZero(Label::AllData), Nop,
+        Counter, And(8), IfNotZero(Label::ShortTag),
+        Length, IfZero(Label::AllData),
         SetTail, Call(Label::Compare), Or(8), SetStatus, Wait,
     // None of the MIC yet: nothing wrong so far.
     At(Label::AllData), Set(10), SetStatus, Wait,
