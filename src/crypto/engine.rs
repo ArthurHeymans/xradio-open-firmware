@@ -37,7 +37,7 @@ impl Transfer<'_> {
     }
 }
 
-#[cfg(target_arch = "arm")]
+#[cfg(any(target_arch = "arm", test))]
 pub(super) const fn hardware_aad_tail_command(aad_length: usize) -> Option<u32> {
     match aad_length {
         22 => Some(0x148b),

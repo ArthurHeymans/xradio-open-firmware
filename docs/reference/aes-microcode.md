@@ -39,10 +39,12 @@ Data moves in *streams* of four 32-bit words. During a stream every register who
 ```text
 X = A xor B            A: nothing, IN or R        B: nothing, IN, W or S
 Y = B xor CIPHER       CIPHER: the result of the block cipher, or nothing
-Z = X or Y             selected by 68 to 6f; feeds W, S and the output FIFO
+Z = X or Y             selected by 68 to 6f; feeds W, S, K and the output FIFO
 ```
 
 X and Y share operand B. Selecting it for one changes it for the other.
+
+Settings outlive a command, an upload and a write of `0x9000`. A program that puts the key on X must select it for Z before loading, or K takes whatever is on Y.
 
 ## Instructions
 
@@ -62,7 +64,7 @@ Instructions take one byte, except branches (two) and the four-way branch (five)
 | `80`, `90` | Skip the next instruction if ACC is zero, if ACC is not zero |
 | `8n`, `9n` | The same, skipping 4*n* + 1 bytes |
 
-Branches stay inside their 256-byte page. The flags come from the last ACC or CNT instruction.
+Branches stay inside their 256-byte page and have no delay slot. The flags come from the last ACC or CNT instruction. Whether a return address survives a second call is not known.
 
 ### Streams and waiting
 
@@ -88,7 +90,7 @@ Branches stay inside their 256-byte page. The flags come from the last ACC or CN
 | `6c`, `6d` | Select bank S; W and S load X, or Y; Z is the same bus |
 | `6e`, `6f` | Select bank S; W and S load S; Z is X, or Y |
 | `7c`, `7d`, `7e`, `7f` | A stream loads no key slot, slot 1, slot 0 or both |
-| `19` | Add 1 to the last word of R, big-endian. Only while the cipher is idle: while it runs, the bytes of R are permuted as well. |
+| `19` | Add 1 to the last word of R, big-endian. Only while the cipher is idle: while it runs, the bytes of R are permuted as well. Loading R four instructions later, or a second `19` directly after, gave wrong results. |
 | `1d` | Add 1 and permute the bytes of R. The vendor uses it while the cipher runs. |
 
 ### Shifter
@@ -125,7 +127,7 @@ These act on the selected bank in the next stream.
 | Byte | Meaning |
 |---|---|
 | `ad` | STATUS = ACC. Bit 3 asks for entry 3. |
-| `ae` | `TAIL`: replace the last ACC bytes on X and Y in each following stream, 0 for none |
+| `ae` | `TAIL`: replace the last ACC bytes on X and Y in the next stream or cipher transfer, whatever it moves. Then it is 0 again. |
 | `be` | `FILL`: what replaces them, below |
 | `af` | `ROT` |
 | `bc` | Shift ACC into the constant byte, high digit first |
@@ -143,7 +145,7 @@ With `FILL` 0 the tail is zero. For example, X = R xor IN with bit 1 set gives R
 
 ### Output
 
-A stream pushes four words, or with `FILL` 0 only the words that hold bytes before the tail. The DMA then writes bytes in order up to the length of the transfer, and drops the rest. When the destination is not word-aligned, the last bytes reach memory only once another word has been pushed.
+A stream of four words pushes four words. With `FILL` 0, zeros in the tail reached memory when more output followed and did not at the end of a transfer, so do not rely on either. The DMA writes bytes in order up to the length of the transfer, and drops the rest. When the destination is not word-aligned, the last bytes reach memory only once another word has been pushed.
 
 ### Not understood
 
@@ -151,24 +153,38 @@ A stream pushes four words, or with `FILL` 0 only the words that hold bytes befo
 
 ## Timing
 
-The engine executes one instruction in about 21 ns. A call and its return add about 4 cycles.
+The engine executes one instruction in about 21 ns. These take longer:
 
-| Event | Cycles |
+| Instructions | Cycles |
 |---|---|
-| `1b` until X, B and the clocks may change | 6 |
-| `1b` until the result needs its destination selected | 43 for AES, 37 for SMS4 |
-| `0c` or `0b` until the clocks or routes may change | 2 more, or 4 after a stream from the input |
+| A branch that is taken | 2 |
+| A call and its return | 3 |
+| `0c` | At least 3, and until 3 after the stream's last word moved. The model assumes the same for `0b` <span class="tag inferred">inferred</span>. |
+| `1f` and `0e` | 2 to 14: one to start, one for each whole word but at least one, and 5, 10 or 5 more for 1, 2 or 3 odd bytes |
 
-The cipher does not hold its result: it leaves when it is ready, and is lost if no register takes it.
+Word *k* of a stream, counted from 0, moves *k* cycles after the start with the clocks and routes set until then. An instruction directly after `14` therefore affects words 2 and 3.
+
+The cipher moves words in the same way, without a stream:
+
+| Cycles after `1b` | Event |
+|---|---|
+| 5 to 8 | It reads X. The instructions that set it up may change from cycle 8 on. The key register needs no clock. |
+| 47 to 50 | The AES result leaves on Y. Its destination must be selected by the instruction in cycle 46. SMS4 is 6 cycles faster. |
+
+The cipher does not hold its result: a word that no register takes is lost.
+
+After `0b` or `0c`, clocks and routes may change at once. Streams that had to wait for their input were not tested.
 
 ## Programs
 
 | Program | Size | Purpose |
 |---|---|---|
-| This firmware's | under 512 bytes | CCMP. [`src/crypto/microcode.rs`](https://github.com/ArthurHeymans/xradio-open-firmware/blob/main/src/crypto/microcode.rs) holds the source, assembled at compile time. |
+| This firmware's | 480 bytes | CCMP. [`src/crypto/microcode.rs`](https://github.com/ArthurHeymans/xradio-open-firmware/blob/main/src/crypto/microcode.rs) holds the source, assembled at compile time. |
 | Vendor AES | 430 bytes | CCMP, and CMAC for protected management frames |
 | Vendor SMS4 | 330 bytes | WAPI |
 
 The vendor firmware uploads whichever of its programs a frame needs. In 200 transfers each with random keys and lengths, the CMAC results of the first and the WAPI encryption results of the second matched a software model.
 
 This firmware's program takes the same commands for CCMP as the vendor's and does not support CMAC. It was tested against a software model with payloads of 1 to 69 bytes, and every third length up to 478, for encryption, decryption and rejection of a changed frame, and at all four byte alignments. A 480-byte payload takes 48 µs, against 40 µs for the vendor's program.
+
+On the host, `cargo test` runs the program in [a model of the engine](https://github.com/ArthurHeymans/xradio-open-firmware/blob/main/src/crypto/model.rs) that follows this page cycle by cycle and refuses what is not measured. It covers the instructions the program uses, not the alignment of the DMA or the engine's registers. The model was compared with the chip on programs with one random byte changed. Of about 21,000 results it gave, the chip differed in 8; [a sample](https://github.com/ArthurHeymans/xradio-open-firmware/blob/main/src/crypto/model_vectors.txt) is part of the test.
