@@ -6,11 +6,17 @@
 //! exist yet.
 
 use crate::global::Global;
+use crate::mmio::mac_objects;
 use crate::packet_ram;
+use clock_reset::Interface as _;
 use core::cell::Cell;
-use tock_registers::interfaces::{Readable, Writeable};
-use tock_registers::registers::{ReadOnly, ReadWrite, WriteOnly};
-use tock_registers::{register_bitfields, register_structs};
+use platform_control::Interface as _;
+use rx_dma::Interface as _;
+use system_control::Interface as _;
+use timers::Interface as _;
+use tock_registers::{
+    Mmio32, Mmio32Nullable, Read, Write, register_bitfields, register_map, register_map_mmio32,
+};
 
 register_bitfields! {
     u32,
@@ -103,151 +109,145 @@ register_bitfields! {
     ],
 }
 
-register_structs! {
+register_map_mmio32! {
     /// The MAC's RX packet DMA (MAC block 0x0600).
-    pub(crate) RxDma {
+    pub(crate) rx_dma {
         /// Enable and activity.
-        (0x00 => pub(crate) control: ReadWrite<u32, RxDmaControl::Register>),
+        0x00 => control: RxDmaControl::Register { Read, Write },
         /// FIFO offset just past the newest frame written.
-        (0x04 => pub(crate) producer: ReadWrite<u32>),
+        0x04 => producer: u32 { Read, Write },
         /// FIFO offset up to which the firmware has released frames.
-        (0x08 => pub(crate) consumer: ReadWrite<u32>),
+        0x08 => consumer: u32 { Read, Write },
         /// Written `0x80`, before `CONTROL`.
-        (0x0c => configuration_0c: WriteOnly<u32>),
-        (0x10 => _reserved0),
+        0x0c => configuration_0c: u32 { Write },
+        0x10 => _,
         /// Written 7.
-        (0x1c => configuration_1c: WriteOnly<u32>),
+        0x1c => configuration_1c: u32 { Write },
         /// Written `0x3000_0000`.
-        (0x20 => configuration_20: WriteOnly<u32>),
-        (0x24 => @END),
+        0x20 => configuration_20: u32 { Write },
     }
 }
 
 const RX_DMA_OFFSET: usize = 0x0600;
 
-pub(crate) fn rx_dma() -> &'static RxDma {
-    unsafe { &*(mac_register(RX_DMA_OFFSET) as *const RxDma) }
+pub(crate) fn rx_dma() -> rx_dma::Real<Mmio32> {
+    unsafe { rx_dma::Real::new(Mmio32::from_addr(mac_register(RX_DMA_OFFSET))) }
 }
 
-register_structs! {
-    ClockReset {
-        (0x00 => _reserved0),
+register_map_mmio32! {
+    clock_reset {
+        0x00 => _,
         /// Written `0x200` once, during DMA and clock set-up. The stack must be
         /// in DTCM; see the transition on this page.
-        (0x04 => control_04: WriteOnly<u32>),
+        0x04 => control_04: u32 { Write },
         /// Selects the remap window read through `WINDOW_VALUE`.
-        (0x08 => window_selector: ReadWrite<u32, WindowSelector::Register>),
-        (0x0c => _reserved1),
+        0x08 => window_selector: WindowSelector::Register { Read, Write },
+        0x0c => _,
         /// The memory probe ORs in `0x0018_0200` and restores the saved value
         /// afterwards.
-        (0x18 => feature_control: ReadWrite<u32>),
-        (0x1c => _reserved2),
+        0x18 => feature_control: u32 { Read, Write },
+        0x1c => _,
         /// The selected remap window. All eight are sampled once at startup.
-        (0x2c => window_value: ReadOnly<u32, RemapWindow::Register>),
-        (0x30 => _reserved3),
+        0x2c => window_value: RemapWindow::Register { Read },
+        0x30 => _,
         /// DMA and clock set-up ORs in `0x00f0_0000`.
-        (0x40 => mask_40: ReadWrite<u32>),
+        0x40 => mask_40: u32 { Read, Write },
         /// Interrupt set-up ANDs with `0x7fff_f777`, clearing bits 31, 11, 7
         /// and 3.
-        (0x44 => mask_44: ReadWrite<u32>),
+        0x44 => mask_44: u32 { Read, Write },
         /// Interrupt set-up ANDs with `0x777f_ffff`; DMA and clock set-up
         /// later ORs in `0xf0`.
-        (0x48 => mask_48: ReadWrite<u32>),
-        (0x4c => @END),
+        0x48 => mask_48: u32 { Read, Write },
     },
 
-    SystemControl {
+    system_control {
         /// Flipped by the memory probe and by DMA and clock set-up.
-        (0x00 => control: ReadWrite<u32, SystemControlBits::Register>),
+        0x00 => control: SystemControlBits::Register { Read, Write },
         /// Probe result.
-        (0x04 => status: ReadOnly<u32, SystemStatusBits::Register>),
+        0x04 => status: SystemStatusBits::Register { Read },
         /// Second control word used by the same two paths.
-        (0x08 => secondary_control: ReadWrite<u32, SecondaryControlBits::Register>),
-        (0x0c => @END),
+        0x08 => secondary_control: SecondaryControlBits::Register { Read, Write },
     },
 
     /// Two timers on a 80 MHz clock divided down to 1 MHz (`prescale`
     /// 0x4f). Timer 0 runs free and is the firmware's clock; timer 1 counts
     /// down `load` microseconds once and then raises IRQ 6.
-    Timers {
+    timers {
         /// Written `0xffff_ffff`, so timer 0 free-runs.
-        (0x00 => timer0_load: WriteOnly<u32>),
+        0x00 => timer0_load: u32 { Write },
         /// Microseconds, counting up. The firmware's only clock; wraps after
         /// 2³² µs (71.6 minutes).
-        (0x04 => now: ReadOnly<u32>),
+        0x04 => now: u32 { Read },
         /// Written `0x80` to start timer 0.
-        (0x08 => timer0_control: WriteOnly<u32, TimerControl::Register>),
-        (0x0c => _reserved0),
+        0x08 => timer0_control: TimerControl::Register { Write },
+        0x0c => _,
         /// `0x4f`: 80 MHz divided to 1 MHz.
-        (0x10 => timer0_prescale: WriteOnly<u32>),
+        0x10 => timer0_prescale: u32 { Write },
         /// One-shot delay in microseconds.
-        (0x14 => timer1_load: WriteOnly<u32>),
-        (0x18 => _reserved1),
+        0x14 => timer1_load: u32 { Write },
+        0x18 => _,
         /// One-shot control: `0xc1` starts, 0 stops. Read back only in a test
         /// image.
-        (0x1c => timer1_control: WriteOnly<u32, TimerControl::Register>),
+        0x1c => timer1_control: TimerControl::Register { Write },
         /// Written 0.
-        (0x20 => timer1_mode: WriteOnly<u32>),
+        0x20 => timer1_mode: u32 { Write },
         /// `0x4f`, as for timer 0.
-        (0x24 => timer1_prescale: WriteOnly<u32>),
-        (0x28 => @END),
+        0x24 => timer1_prescale: u32 { Write },
     },
 
-    PlatformControl {
-        (0x00 => _reserved0),
+    platform_control {
+        0x00 => _,
         /// DMA and clock set-up writes `0x0004_0090`. Not a CPU-form DTCM
         /// address; the encoding is unknown.
-        (0x58 => shared_pointer: WriteOnly<u32>),
-        (0x5c => _reserved1),
+        0x58 => shared_pointer: u32 { Write },
+        0x5c => _,
         /// PHY controller run and halt (inferred). DMA and clock set-up writes `0x10`;
         /// RF start-up writes `0x11` and then 1 if bit 0 reads clear;
         /// stopping the radio, or dozing the receiver, writes `0x10` again.
-        (0x64 => power_control: ReadWrite<u32>),
-        (0x68 => _reserved2),
+        0x64 => power_control: u32 { Read, Write },
+        0x68 => _,
         /// Clock/PLL settle flag.
-        (0x80 => ready_status: ReadOnly<u32, PlatformReady::Register>),
+        0x80 => ready_status: PlatformReady::Register { Read },
         /// `0x0c02` or `0x0042`, chosen by `CLOCK_STATUS` bit 3.
-        (0x84 => clock_flags: WriteOnly<u32>),
-        (0x88 => _reserved3),
+        0x84 => clock_flags: u32 { Write },
+        0x88 => _,
         /// Read once to choose the `CLOCK_FLAGS` value.
-        (0x94 => clock_status: ReadOnly<u32, PlatformClockStatus::Register>),
-        (0x98 => _reserved4),
+        0x94 => clock_status: PlatformClockStatus::Register { Read },
+        0x98 => _,
         /// Written 6.
-        (0x9c => parameter_9c: WriteOnly<u32>),
+        0x9c => parameter_9c: u32 { Write },
         /// Written 31.
-        (0xa0 => parameter_a0: WriteOnly<u32>),
-        (0xa4 => _reserved5),
+        0xa0 => parameter_a0: u32 { Write },
+        0xa4 => _,
         /// Clear bit 0 and set bit 23 before platform preparation; later OR
         /// in `0x0012_0000` if no remap window is present.
-        (0xbc => configuration: ReadWrite<u32, PlatformConfiguration::Register>),
-        (0xc0 => @END),
+        0xbc => configuration: PlatformConfiguration::Register { Read, Write },
     },
 
     /// Nine words the vendor writes once, after subsystem initialization
     /// and before it enables interrupts. Replaying them changed nothing
     /// measurable, so their meaning is unproven and the firmware does not
     /// write them.
-    InterruptRouting {
-        (0x00 => _reserved0),
+    interrupt_routing {
+        0x00 => _,
         /// Written `0x000`.
-        (0x10 => route_10: WriteOnly<u32>),
+        0x10 => route_10: u32 { Write },
         /// Written `0x3fd`.
-        (0x14 => route_14: WriteOnly<u32>),
+        0x14 => route_14: u32 { Write },
         /// Written `0x3fa`.
-        (0x18 => route_18: WriteOnly<u32>),
+        0x18 => route_18: u32 { Write },
         /// Written `0x3ff`.
-        (0x1c => route_1c: WriteOnly<u32>),
+        0x1c => route_1c: u32 { Write },
         /// Written `0x01b`.
-        (0x20 => route_20: WriteOnly<u32>),
+        0x20 => route_20: u32 { Write },
         /// Written `0x05b`.
-        (0x24 => route_24: WriteOnly<u32>),
+        0x24 => route_24: u32 { Write },
         /// Written `0x0b6`.
-        (0x28 => route_28: WriteOnly<u32>),
+        0x28 => route_28: u32 { Write },
         /// Written `0x10a`.
-        (0x2c => route_2c: WriteOnly<u32>),
+        0x2c => route_2c: u32 { Write },
         /// Written `0x12c`.
-        (0x30 => route_30: WriteOnly<u32>),
-        (0x34 => @END),
+        0x30 => route_30: u32 { Write },
     }
 }
 
@@ -289,20 +289,20 @@ pub const fn tx_ring_register_offset(offset: usize) -> usize {
 #[used]
 pub static REMAP_DEBUG_INDEX: u32 = 0;
 
-fn clock_reset() -> &'static ClockReset {
-    unsafe { &*(CLOCK_RESET_BASE as *const ClockReset) }
+fn clock_reset() -> clock_reset::Real<Mmio32> {
+    unsafe { clock_reset::Real::new(Mmio32::from_addr(CLOCK_RESET_BASE)) }
 }
 
-fn system_control() -> &'static SystemControl {
-    unsafe { &*(SYSTEM_CONTROL_BASE as *const SystemControl) }
+fn system_control() -> system_control::Real<Mmio32> {
+    unsafe { system_control::Real::new(Mmio32::from_addr(SYSTEM_CONTROL_BASE)) }
 }
 
-fn timers() -> &'static Timers {
-    unsafe { &*(TIMERS_BASE as *const Timers) }
+fn timers() -> timers::Real<Mmio32> {
+    unsafe { timers::Real::new(Mmio32::from_addr(TIMERS_BASE)) }
 }
 
-fn platform_control() -> &'static PlatformControl {
-    unsafe { &*(PLATFORM_CONTROL_BASE as *const PlatformControl) }
+fn platform_control() -> platform_control::Real<Mmio32> {
+    unsafe { platform_control::Real::new(Mmio32::from_addr(PLATFORM_CONTROL_BASE)) }
 }
 
 /// Startup facts sampled by `initialize_runtime_state` and
@@ -326,8 +326,18 @@ fn boot() -> &'static BootState {
     &BOOT_STATE
 }
 
-fn register32(address: usize) -> &'static ReadWrite<u32> {
-    unsafe { &*(address as *const ReadWrite<u32>) }
+register_map! {
+    /// One word known only by its address. The nullable bus spares computed
+    /// addresses a null check.
+    #[bus(Mmio32Nullable)]
+    word: u32 { Read, Write },
+}
+
+/// The word at `address`. Not for packet RAM: see [`mac_objects`].
+fn register32(address: usize) -> word::Real<Mmio32Nullable> {
+    // SAFETY: this module passes always-mapped device registers and one word
+    // of the vendor's high SRAM, which Rust does not own.
+    unsafe { word::Real::new(Mmio32Nullable::from_addr(address)) }
 }
 
 fn post_code(_value: u32) {}
@@ -350,7 +360,7 @@ pub fn initialize_runtime_state() {
 /// Free-running microsecond timer. The vendor adds a DTCM offset that is
 /// always zero.
 pub fn timer_now() -> u32 {
-    timers().now.get()
+    timers().now().get()
 }
 
 /// Timer 1's interrupt source.
@@ -370,11 +380,11 @@ pub fn wait_for_event(limit_us: u32) {
             return;
         }
         let timers = timers();
-        timers.timer1_control.set(0);
-        timers.timer1_load.set(limit_us);
-        timers.timer1_control.set(0xc1);
+        timers.timer1_control().set(0);
+        timers.timer1_load().set(limit_us);
+        timers.timer1_control().set(0xc1);
         crate::cpu::wait_for_interrupt();
-        timers.timer1_control.set(0);
+        timers.timer1_control().set(0);
         crate::interrupts::acknowledge(1 << TIMER1_IRQ);
     });
 }
@@ -399,12 +409,14 @@ pub fn startup_mode() -> u16 {
 /// Samples and records the eight hardware remap windows (`FUN_00015944`).
 fn sample_remap_windows() {
     let clock = clock_reset();
-    let selector = clock.window_selector.get() & !0x1c;
+    let selector = clock.window_selector().get() & !0x1c;
     let mut any = 0;
 
     for index in 0..8 {
-        clock.window_selector.set(selector | ((index as u32) << 2));
-        let value = clock.window_value.get();
+        clock
+            .window_selector()
+            .set(selector | ((index as u32) << 2));
+        let value = clock.window_value().get();
         any |= value;
         boot().remap_windows[index].set(value);
     }
@@ -432,8 +444,8 @@ fn sample_remap_windows() {
 pub fn prepare_main_control() {
     let platform = platform_control();
     platform
-        .configuration
-        .set((platform.configuration.get() & !1) | 0x0080_0000);
+        .configuration()
+        .set((platform.configuration().get() & !1) | 0x0080_0000);
 }
 
 /// Inspired by `FUN_000009e0`, including interrupt-controller initialization.
@@ -452,35 +464,37 @@ pub fn prepare_memory_and_interrupts() {
 
     if remap_control & 0x0800_0000 == 0 {
         boot().startup_mode.set(3);
-        let saved_features = clock.feature_control.get();
-        clock.feature_control.set(saved_features | 0x0018_0200);
-        system.control.set((system.control.get() & !0x20) | 0x40);
+        let saved_features = clock.feature_control().get();
+        clock.feature_control().set(saved_features | 0x0018_0200);
         system
-            .secondary_control
-            .set(system.secondary_control.get() | 0x40);
+            .control()
+            .set((system.control().get() & !0x20) | 0x40);
+        system
+            .secondary_control()
+            .set(system.secondary_control().get() | 0x40);
 
-        if system.status.get() & 0x20 != 0 {
+        if system.status().get() & 0x20 != 0 {
             system
-                .secondary_control
-                .set(system.secondary_control.get() & !0x40);
-            if system.status.get() & 0x20 == 0 {
+                .secondary_control()
+                .set(system.secondary_control().get() & !0x40);
+            if system.status().get() & 0x20 == 0 {
                 boot().startup_mode.set(1);
             }
         }
-        clock.feature_control.set(saved_features);
+        clock.feature_control().set(saved_features);
     }
 
     let timers = timers();
-    timers.timer0_load.set(u32::MAX);
-    timers.timer0_prescale.set(0x4f);
-    timers.timer0_control.set(0x80);
-    timers.timer1_prescale.set(0x4f);
-    timers.timer1_mode.set(0);
+    timers.timer0_load().set(u32::MAX);
+    timers.timer0_prescale().set(0x4f);
+    timers.timer0_control().set(0x80);
+    timers.timer1_prescale().set(0x4f);
+    timers.timer1_mode().set(0);
 
     crate::interrupts::reset();
 
-    clock.mask_44.set(clock.mask_44.get() & 0x7fff_f777);
-    clock.mask_48.set(clock.mask_48.get() & 0x777f_ffff);
+    clock.mask_44().set(clock.mask_44().get() & 0x7fff_f777);
+    clock.mask_48().set(clock.mask_48().get() & 0x777f_ffff);
 }
 
 /// Reproduces the hardware-visible part of `0x00000a74 -> 0xfff019aa`.
@@ -505,38 +519,40 @@ pub fn prepare_dma_and_clocks() {
     let clock = clock_reset();
     let platform = platform_control();
 
-    system.control.set((system.control.get() & !0x80) | 0x10);
     system
-        .secondary_control
-        .set(system.secondary_control.get() & !0x10);
+        .control()
+        .set((system.control().get() & !0x80) | 0x10);
+    system
+        .secondary_control()
+        .set(system.secondary_control().get() & !0x10);
     post_code(0x444d_4301);
-    clock.mask_48.set(clock.mask_48.get() | 0xf0);
-    clock.mask_40.set(clock.mask_40.get() | 0x00f0_0000);
+    clock.mask_48().set(clock.mask_48().get() | 0xf0);
+    clock.mask_40().set(clock.mask_40().get() | 0x00f0_0000);
     post_code(0x444d_4302);
 
-    platform.shared_pointer.set(0x0004_0090);
-    platform.power_control.set(0x10);
+    platform.shared_pointer().set(0x0004_0090);
+    platform.power_control().set(0x10);
     if !remap_windows_present() {
         platform
-            .configuration
-            .set(platform.configuration.get() | 0x0012_0000);
+            .configuration()
+            .set(platform.configuration().get() | 0x0012_0000);
     }
     post_code(0x444d_4303);
 
     // Preserve the exact 0x00000bb0 transition. Loss of the 0x0900ff98 alias
     // after this write is not evidence that the CPU stopped executing.
     post_code(0x444d_4331);
-    clock.control_04.set(0x200);
+    clock.control_04().set(0x200);
     post_code(0x444d_4332);
-    platform.parameter_a0.set(31);
+    platform.parameter_a0().set(31);
     post_code(0x444d_4333);
-    platform.parameter_9c.set(6);
+    platform.parameter_9c().set(6);
     // The vendor also registers a handler for source 4 here. This firmware
     // has none, so the source stays disabled.
     post_code(0x444d_4304);
 
     let mut attempts = 0;
-    while platform.ready_status.get() & 1 == 0 && attempts < 0x200 {
+    while platform.ready_status().get() & 1 == 0 && attempts < 0x200 {
         attempts += 1;
     }
     post_code(0x444d_4305);
@@ -545,9 +561,9 @@ pub fn prepare_dma_and_clocks() {
 
     // The vendor also records the chosen clock parameters in DTCM; nothing
     // reads them back.
-    let alternate = platform.clock_status.get() & 8 == 0;
+    let alternate = platform.clock_status().get() & 8 == 0;
     platform
-        .clock_flags
+        .clock_flags()
         .set(if alternate { 0x0c02 } else { 0x0042 });
     post_code(0x444d_4307);
 }
@@ -711,12 +727,12 @@ pub fn prepare_packet_dma() {
     // internal routing state -- which is exactly what we are testing, since
     // vendor never leaks TX command-fetch bytes into the RX FIFO and we do.
     let dma = rx_dma();
-    dma.configuration_0c.set(0x80);
-    dma.control.set(0x0102_0418);
-    dma.configuration_1c.set(7);
-    dma.producer.set(0);
-    dma.consumer.set(0);
-    dma.configuration_20.set(0x3000_0000);
+    dma.configuration_0c().set(0x80);
+    dma.control().set(0x0102_0418);
+    dma.configuration_1c().set(7);
+    dma.producer().set(0);
+    dma.consumer().set(0);
+    dma.configuration_20().set(0x3000_0000);
 
     register32(0x09c0_0200).set(0);
     register32(0x09c0_0204).set(0);
@@ -770,12 +786,15 @@ pub fn prepare_packet_dma() {
     register32(0x09c0_0e8c).set(0xbf);
     post_code(0x5044_4d03);
     let list_base = packet_ram::automatic_response_list().start;
-    register32(list_base).set(0x4e14_0000);
+    let list = mac_objects(list_base);
+    list.write32(list_base, 0x4e14_0000);
     for index in 0..33 {
-        register32(list_base + 4 + index * 4)
-            .set(0x2200_0000 | unsafe { packet_ram::mac_packet_offset_unchecked(list_base) });
+        list.write32(
+            list_base + 4 + index * 4,
+            0x2200_0000 | unsafe { packet_ram::mac_packet_offset_unchecked(list_base) },
+        );
     }
-    register32(list_base + 4 + 33 * 4).set(0xf000_0000);
+    list.write32(list_base + 4 + 33 * 4, 0xf000_0000);
     post_code(0x5044_4d23);
 
     // Hardware-visible head of FUN_00000044, called here by FUN_000000f6.

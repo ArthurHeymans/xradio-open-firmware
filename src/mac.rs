@@ -2,7 +2,7 @@
 
 use crate::global::Global;
 use core::cell::Cell;
-use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
+use tock_registers::{Read, Write};
 
 use crate::{packet_ram, platform};
 
@@ -975,11 +975,12 @@ pub fn initialize_startup_state(
 ) -> Result<(), MacStartupError> {
     // 0x14e -> 0x7e50: stop packet DMA and wait for bit 23 to clear.
     use crate::platform::RxDmaControl::{ACTIVE, ENABLE};
+    use crate::platform::rx_dma::Interface as _;
     let dma = crate::platform::rx_dma();
-    if dma.control.is_set(ENABLE) {
-        dma.control.modify(ENABLE::CLEAR);
+    if dma.control().is_set(ENABLE) {
+        dma.control().modify(ENABLE::CLEAR);
         let mut polls = 0;
-        while dma.control.is_set(ACTIVE) {
+        while dma.control().is_set(ACTIVE) {
             if polls >= max_polls {
                 return Err(MacStartupError::PacketDmaStopTimeout);
             }
@@ -991,8 +992,8 @@ pub fn initialize_startup_state(
     low_mac.receive_gate.set(true);
 
     // 0x152 -> 0x10024: collapse producer, consumer, scan, and release.
-    dma.consumer.set(dma.producer.get());
-    dma.control.set(dma.control.get());
+    dma.consumer().set(dma.producer().get());
+    dma.control().set(dma.control().get());
 
     // Normal startup clears these two descriptor-source halfwords here;
     // `fw_subsystem_init` never copies them from PAS_BASE-8.

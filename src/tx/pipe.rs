@@ -408,30 +408,34 @@ tock_registers::register_bitfields! {
     ],
 }
 
+/// The access the firmware makes to a ring register, for the manual's tables.
+type ReadWrite = u32;
+type WriteOnly = u32;
+
 /// Registers of one TX ring. Only used for its offsets: the firmware reaches
 /// the rings through `Hw` so that host tests can stand in for them.
 #[repr(C)]
 pub(crate) struct TxHardwareRingLayout {
     /// One airtime word per published command slot, written before `GO`.
-    pub(crate) duration_fifo: tock_registers::registers::WriteOnly<u32>,
+    pub(crate) duration_fifo: WriteOnly,
     pub(crate) _unknown_04: [u8; 8],
     /// MAC packet offset of the pipe's first command slot. Written at
     /// packet-DMA start-up and again at MAC start-up.
-    pub(crate) command_base: tock_registers::registers::WriteOnly<u32>,
+    pub(crate) command_base: WriteOnly,
     /// Command descriptor size, `0x54`. Written at packet-DMA start-up and
     /// again at MAC start-up.
-    pub(crate) command_length: tock_registers::registers::WriteOnly<u32>,
+    pub(crate) command_length: WriteOnly,
     /// Written 1 at both start-up passes. In operation, 0 as each
     /// descriptor is staged and 1 once per publication, after the duration
     /// words. A retry does not write it.
-    pub(crate) go: tock_registers::registers::WriteOnly<u32>,
+    pub(crate) go: WriteOnly,
     /// `0xff00_ffff` marks the pipe retry-inactive.
-    pub(crate) inactive_sentinel: tock_registers::registers::WriteOnly<u32>,
+    pub(crate) inactive_sentinel: WriteOnly,
     /// Written 1 after a slot is given up; acknowledges the completion
     /// (inferred).
-    pub(crate) completion_word: tock_registers::registers::WriteOnly<u32>,
+    pub(crate) completion_word: WriteOnly,
     /// Current slot and pending mask; see the bit layout below.
-    pub(crate) cursor_and_pending_mask: tock_registers::registers::ReadWrite<u32>,
+    pub(crate) cursor_and_pending_mask: ReadWrite,
 }
 
 #[repr(transparent)]

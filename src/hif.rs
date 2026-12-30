@@ -7,10 +7,10 @@
 use crate::global::Global;
 use crate::packet_ram;
 use crate::radio::{PendingIndication, RxToken};
-use tock_registers::interfaces::{Readable, Writeable};
-use tock_registers::register_bitfields;
-use tock_registers::register_structs;
-use tock_registers::registers::{ReadOnly, ReadWrite, WriteOnly};
+use descriptor::Interface as _;
+use hif_shared::Interface as _;
+use rx_shared::Interface as _;
+use tock_registers::{Mmio32, Read, RegisterArray, Write, register_bitfields, register_map_mmio32};
 
 register_bitfields![
     u32,
@@ -46,45 +46,42 @@ register_bitfields![
     ]
 ];
 
-register_structs! {
-    Descriptor {
+register_map_mmio32! {
+    descriptor {
         /// Bus address of the buffer (`cpu & 0xf6ff_ffff`).
-        (0x00 => address: ReadWrite<u32>),
+        0x00 => address: u32 { Read, Write },
         /// Length, ownership and sequence.
-        (0x04 => control: ReadWrite<u32, DescriptorControl::Register>),
-        (0x08 => @END),
+        0x04 => control: DescriptorControl::Register { Read, Write },
     },
 
-    RxShared {
+    rx_shared {
         /// Host-to-firmware descriptors. Descriptors 0–29 start with the
         /// `0x660`-byte input buffers and 30 and 31 start empty; as the
         /// firmware returns buffers it refills the ring in turn, so all 32
         /// come into use.
-        (0x00 => descriptors: [Descriptor; 32]),
-        (0x100 => @END),
+        0x00 => descriptors: [descriptor; 32],
     },
 
-    HifShared {
+    hif_shared {
         /// Firmware-to-host descriptors. Each points at a `0x180`-byte output
         /// buffer or, for a received frame, straight at its RX FIFO slot.
-        (0x00 => tx: [Descriptor; 4]),
+        0x00 => tx: [descriptor; 4],
         /// Length mask.
-        (0x20 => control: ReadWrite<u32, HifControl::Register>),
+        0x20 => control: HifControl::Register { Read, Write },
         /// Pending causes; raise IRQ 13.
-        (0x24 => status: ReadOnly<u32, HifStatus::Register>),
+        0x24 => status: HifStatus::Register { Read },
         /// Write the causes read from `STATUS` to clear them. Re-arming IRQ 13
         /// before every cause is acknowledged loses events.
-        (0x28 => interrupt_ack: WriteOnly<u32, HifStatus::Register>),
+        0x28 => interrupt_ack: HifStatus::Register { Write },
         /// Bus address of the fatal-exception message buffer.
-        (0x2c => emergency_address: ReadWrite<u32>),
+        0x2c => emergency_address: u32 { Read, Write },
         /// Descriptor control word for the fatal-exception message.
-        (0x30 => emergency_control: ReadWrite<u32, DescriptorControl::Register>),
+        0x30 => emergency_control: DescriptorControl::Register { Read, Write },
         /// Startup handshake.
-        (0x34 => startup_status: ReadOnly<u32, HifStartup::Register>),
-        (0x38 => _reserved1),
+        0x34 => startup_status: HifStartup::Register { Read },
+        0x38 => _,
         /// Read once during the host handshake; the value is discarded.
-        (0x40 => activation: ReadOnly<u32>),
-        (0x44 => @END),
+        0x40 => activation: u32 { Read },
     }
 }
 
@@ -263,26 +260,38 @@ impl HifQueues {
     }
 }
 
-/// The host-to-firmware descriptor ring and its registers.
-fn rx_shared() -> &'static RxShared {
-    // SAFETY: the HIF block's fixed register and descriptor window, always
-    // mapped; its fields are registers, accessed volatilely only.
-    unsafe { &*(RX_DESCRIPTOR_BASE as *const RxShared) }
+/// The firmware-to-host descriptor ring and the shared HIF registers.
+fn tx_shared() -> hif_shared::Real<Mmio32> {
+    // SAFETY: as for `rx_descriptor`.
+    unsafe { hif_shared::Real::new(Mmio32::from_addr(TX_DESCRIPTOR_BASE)) }
 }
 
-/// The firmware-to-host descriptor ring and the shared HIF registers.
-fn tx_shared() -> &'static HifShared {
-    // SAFETY: as for `rx_shared`.
-    unsafe { &*(TX_DESCRIPTOR_BASE as *const HifShared) }
+/// Host-to-firmware descriptor `index`, a count that wraps around the ring.
+fn rx_descriptor(index: u32) -> descriptor::Real<Mmio32> {
+    // SAFETY: the HIF block's fixed register and descriptor window, always
+    // mapped; its fields are registers, accessed volatilely only.
+    let shared = unsafe { rx_shared::Real::new(Mmio32::from_addr(RX_DESCRIPTOR_BASE)) };
+    shared
+        .descriptors()
+        .get((index & 31) as usize)
+        .expect("masked to the ring")
+}
+
+/// Firmware-to-host descriptor `index`, a count that wraps around the ring.
+fn tx_descriptor(index: u32) -> descriptor::Real<Mmio32> {
+    tx_shared()
+        .tx()
+        .get((index & 3) as usize)
+        .expect("masked to the ring")
 }
 
 /// Reads the activation word once, then polls startup status until the ready
 /// bit clears or `max_polls` is exhausted.
 pub(crate) fn try_activate(max_polls: u32) -> bool {
     let shared = tx_shared();
-    let _ = shared.activation.get();
+    let _ = shared.activation().get();
     for _ in 0..max_polls {
-        if !shared.startup_status.is_set(HifStartup::WAIT) {
+        if !shared.startup_status().is_set(HifStartup::WAIT) {
             return true;
         }
         core::hint::spin_loop();
@@ -327,7 +336,7 @@ impl ReturnedRx {
 pub struct Transport {
     state: &'static mut HifRingState,
     queues: &'static mut HifQueues,
-    shared: &'static HifShared,
+    shared: hif_shared::Real<Mmio32>,
     backing: [Option<OutputBacking>; OUTPUT_QUEUE_DEPTH as usize],
     /// RX FIFO slots the host has read, oldest first, for the radio to
     /// release ([`Transport::take_returned_rx`]).
@@ -402,12 +411,12 @@ unsafe fn next_emergency_sequence() -> u16 {
     }
 }
 
-fn publish_emergency_descriptor(shared: &HifShared, length: u16) {
+fn publish_emergency_descriptor(shared: hif_shared::Real<Mmio32>, length: u16) {
     shared
-        .emergency_address
+        .emergency_address()
         .set(unsafe { known_dma_bus_address(packet_ram::hif_output(0)) });
     shared
-        .emergency_control
+        .emergency_control()
         .set(u32::from(length).wrapping_add(1).wrapping_rem(1 << 13) | 1);
     drain_write_buffer();
 }
@@ -515,7 +524,6 @@ impl Transport {
         queues: &'static mut HifQueues,
     ) -> Self {
         postcode(0x4849_4e00);
-        let rx_shared = rx_shared();
         let shared = tx_shared();
 
         *state = HifRingState {
@@ -529,19 +537,22 @@ impl Transport {
         reset_hif_sequence();
         postcode(0x4849_4e01);
 
-        for (index, descriptor) in rx_shared.descriptors.iter().enumerate() {
+        for (index, buffer) in queues.rx_buffers.iter_mut().enumerate() {
+            let descriptor = rx_descriptor(index as u32);
             postcode(0x4849_5100 | index as u32);
             if index < RX_BUFFER_COUNT {
                 let address = packet_ram::hif_input(index);
-                queues.rx_buffers[index] = address as u32;
+                *buffer = address as u32;
                 descriptor
-                    .address
+                    .address()
                     .set(unsafe { known_dma_bus_address(address) });
-                descriptor.control.set((RX_BUFFER_SIZE as u32 + 1) & 0x1fff);
+                descriptor
+                    .control()
+                    .set((RX_BUFFER_SIZE as u32 + 1) & 0x1fff);
             } else {
-                queues.rx_buffers[index] = 0;
-                descriptor.address.set(0);
-                descriptor.control.set(0);
+                *buffer = 0;
+                descriptor.address().set(0);
+                descriptor.control().set(0);
             }
         }
         postcode(0x4849_4e02);
@@ -552,15 +563,15 @@ impl Transport {
         crate::interrupts::rearm(HIF_IRQ);
         postcode(0x4849_4e04);
 
-        shared.interrupt_ack.set(0x07ff);
+        shared.interrupt_ack().set(0x07ff);
         postcode(0x4849_4e05);
-        let control = if shared.control.get() & (1 << 10) != 0 {
+        let control = if shared.control().get() & (1 << 10) != 0 {
             0x07f7
         } else {
             0x07ff
         };
         state.tx_length_mask = control & 0x07f8;
-        shared.control.write(HifControl::LENGTH_MASK.val(control));
+        shared.control().write(HifControl::LENGTH_MASK.val(control));
         postcode(0x4849_4e06);
 
         Self {
@@ -589,9 +600,9 @@ impl Transport {
         // handler masked IRQ 13, which stays masked until the causes are
         // acknowledged below.
         let raised = crate::interrupts::take(HIF_IRQ);
-        let status = self.shared.status.get();
+        let status = self.shared.status().get();
         if status != 0 {
-            self.shared.interrupt_ack.set(status);
+            self.shared.interrupt_ack().set(status);
             // Vendor IRQ 13 schedules `hif_tx_confirm_drain()` only for HIF
             // status bit 1. A cleared descriptor control word alone is not a
             // transfer-completion notification: the engine may clear it after
@@ -634,12 +645,11 @@ impl Transport {
         let sequenced_id = (header_id & 0x1fff) | sequence;
         unsafe { ((buffer_address + 2) as *mut u16).write_volatile(sequenced_id) };
 
-        let descriptor_slot = (staged & 3) as usize;
-        let descriptor = &self.shared.tx[descriptor_slot];
-        descriptor.address.set(bus_address);
+        let descriptor = tx_descriptor(staged);
+        descriptor.address().set(bus_address);
         let descriptor_control =
             owned_descriptor_length(length) | (descriptor_sequence(header_id) << 13);
-        descriptor.control.set(descriptor_control);
+        descriptor.control().set(descriptor_control);
         set_tx_producer(staged.wrapping_add(1));
     }
 
@@ -652,8 +662,7 @@ impl Transport {
         let mut consumer = self.state.tx_consumer;
         let mut queue_consumer = self.state.tx_reclaimed;
         while consumer != producer {
-            let descriptor_slot = (consumer & 3) as usize;
-            if self.shared.tx[descriptor_slot].control.get() & 1 != 0 {
+            if tx_descriptor(consumer).control().get() & 1 != 0 {
                 break;
             }
 
@@ -739,11 +748,11 @@ impl Transport {
         self.queues.rx_released = self.queues.rx_released.wrapping_add(1);
         let producer = self.state.rx_producer;
         let producer_slot = (producer & 31) as usize;
-        let producer_descriptor = &rx_shared().descriptors[producer_slot];
+        let producer_descriptor = rx_descriptor(producer);
         self.queues.rx_buffers[producer_slot] = buffer_address as u32;
-        producer_descriptor.address.set(bus_address);
+        producer_descriptor.address().set(bus_address);
         producer_descriptor
-            .control
+            .control()
             .set((RX_BUFFER_SIZE as u32 + 1) & 0x1fff);
         self.state.rx_producer = producer.wrapping_add(1);
     }
@@ -758,8 +767,8 @@ impl Transport {
         if consumer == self.state.rx_producer {
             return false;
         }
-        let descriptor = &rx_shared().descriptors[(consumer & 31) as usize];
-        descriptor.control.get() & 1 == 0
+        let descriptor = rx_descriptor(consumer);
+        descriptor.control().get() & 1 == 0
     }
 
     fn schedule_ready_successor_request(&mut self) {
@@ -822,8 +831,8 @@ impl Transport {
             return None;
         }
 
-        let descriptor = &rx_shared().descriptors[(consumer & 31) as usize];
-        let control = descriptor.control.get();
+        let descriptor = rx_descriptor(consumer);
+        let control = descriptor.control().get();
         if control & 1 != 0 {
             return None;
         }
@@ -865,7 +874,7 @@ impl Transport {
                     word(0x14),
                     word(0x18),
                     word(0x1c),
-                    self.shared.status.get(),
+                    self.shared.status().get(),
                     tx_producer(),
                     self.state.tx_consumer,
                     self.state.tx_queued,

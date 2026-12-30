@@ -12,9 +12,10 @@ pub use calibration::*;
 pub use channel::*;
 
 use crate::global::Global;
+use crate::platform::rx_dma::Interface as _;
 use core::cell::{Cell, RefCell};
 use core::mem::MaybeUninit;
-use tock_registers::interfaces::{ReadWriteable, Readable};
+use tock_registers::{Read, Write};
 
 use zerocopy::byteorder::little_endian::U16;
 use zerocopy::{Immutable, IntoBytes};
@@ -586,7 +587,7 @@ pub fn wake_receiver(interface: Option<u8>) -> bool {
 
 fn set_packet_receive_enabled(enabled: bool, max_polls: u32) -> bool {
     use crate::platform::RxDmaControl::{ACTIVE, ENABLE};
-    let control = &crate::platform::rx_dma().control;
+    let control = crate::platform::rx_dma().control();
     if enabled {
         control.modify(ENABLE::SET);
         let low_mac = crate::mac::low_mac();
@@ -652,14 +653,14 @@ pub fn start_scan_stop_calibration_state() {
 #[cfg(target_arch = "arm")]
 pub fn begin_scan_stop_rx_disable() {
     crate::platform::rx_dma()
-        .control
+        .control()
         .modify(crate::platform::RxDmaControl::ENABLE::CLEAR);
 }
 
 #[cfg(target_arch = "arm")]
 pub fn scan_stop_rx_hardware_drained() -> bool {
     let drained = !crate::platform::rx_dma()
-        .control
+        .control()
         .is_set(crate::platform::RxDmaControl::ACTIVE);
     if drained {
         let low_mac = crate::mac::low_mac();
