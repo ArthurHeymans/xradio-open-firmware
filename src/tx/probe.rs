@@ -330,7 +330,7 @@ fn apply_host_request(
     context.flags.set(tx_flags);
 }
 
-/// Prepare one host-supplied unicast management or EAPOL frame for the
+/// Prepare one host-supplied management or unicast EAPOL frame for the
 /// single-context MAC publication path.
 ///
 /// # Safety
@@ -346,7 +346,7 @@ pub(crate) fn prepare_legacy_control_publication(
 ) -> Result<PreparedProbePublication, ProbeBuildError> {
     if if_id > 1
         || !crate::vif::is_active(if_id)
-        || (!request.is_unicast_management() && !request.is_unicast_eapol())
+        || (!request.is_management() && !request.is_unicast_eapol())
     {
         return Err(ProbeBuildError::InvalidInterface);
     }
@@ -378,7 +378,7 @@ pub(crate) fn prepare_host_management_publication(
     request: &crate::wsm::TxRequest<'_>,
     if_id: u8,
 ) -> Result<PreparedProbePublication, ProbeBuildError> {
-    if request.is_unicast_management() || request.is_unicast_eapol() {
+    if request.is_management() || request.is_unicast_eapol() {
         return prepare_legacy_control_publication(mac, scratch, crypto, request, if_id);
     }
     if if_id > 1 || !crate::vif::is_active(if_id) {

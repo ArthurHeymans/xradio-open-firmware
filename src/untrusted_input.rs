@@ -138,7 +138,7 @@ fn host_request(id: u16, payload: &[u8]) {
         Request::Tx(Ok(tx)) => {
             let _ = (
                 tx.is_unicast(),
-                tx.is_unicast_management(),
+                tx.is_management(),
                 tx.is_unicast_eapol(),
                 tx.takes_data_path(),
                 tx.is_unicast_data(),
