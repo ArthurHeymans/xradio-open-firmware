@@ -6,11 +6,9 @@
 use super::qos_tid;
 use super::{CCMP_HEADER_LEN, CCMP_MIC_LEN, CcmpError};
 #[cfg(target_arch = "arm")]
-use tock_registers::{
-    interfaces::{Readable, Writeable},
-    register_bitfields, register_structs,
-    registers::{ReadWrite, WriteOnly},
-};
+use aes_registers::Interface as _;
+#[cfg(target_arch = "arm")]
+use tock_registers::{Mmio32, Read, Write, register_bitfields, register_map_mmio32};
 
 /// One CCMP transfer, apart from the frame it works on.
 pub(super) struct Transfer<'a> {
@@ -96,22 +94,21 @@ register_bitfields! {
 }
 
 #[cfg(target_arch = "arm")]
-register_structs! {
-    AesRegisters {
+register_map_mmio32! {
+    aes_registers {
         /// Write a command word; read status.
-        (0x00 => command_status: ReadWrite<u32, AesStatus::Register>),
+        0x00 => command_status: AesStatus::Register { Read, Write },
         /// Little-endian key, CCM context and AAD words.
-        (0x04 => fifo: WriteOnly<u32>),
+        0x04 => fifo: u32 { Write },
         /// Initialization stream; see the start-up self-test.
-        (0x08 => init_port: WriteOnly<u32>),
-        (0x0c => _reserved),
+        0x08 => init_port: u32 { Write },
+        0x0c => _,
         /// DMA source, `cpu & 0xf6ff_ffff`.
-        (0x10 => source: ReadWrite<u32>),
+        0x10 => source: u32 { Read, Write },
         /// DMA destination, same encoding.
-        (0x14 => destination: ReadWrite<u32>),
+        0x14 => destination: u32 { Read, Write },
         /// Payload length in octets, excluding CCMP header and MIC.
-        (0x18 => length: ReadWrite<u32>),
-        (0x1c => @END),
+        0x18 => length: u32 { Read, Write },
     }
 }
 
@@ -153,14 +150,14 @@ impl Engine {
         }
     }
 
-    fn registers(&self) -> &'static AesRegisters {
+    fn registers(&self) -> aes_registers::Real<Mmio32> {
         // SAFETY: the AES block is always-mapped MMIO at this address, and
         // `Engine` is its only user.
-        unsafe { &*(crate::platform::aes_register_base() as *const AesRegisters) }
+        unsafe { aes_registers::Real::new(Mmio32::from_addr(crate::platform::aes_register_base())) }
     }
 
     pub fn status(&self) -> u32 {
-        self.registers().command_status.get()
+        self.registers().command_status().get()
     }
 
     pub fn irqs(&self) -> u32 {
@@ -185,7 +182,7 @@ impl Engine {
 
     fn write_fifo_block(&self, block: &[u8]) {
         for &word in block.as_chunks::<4>().0 {
-            self.registers().fifo.set(u32::from_le_bytes(word));
+            self.registers().fifo().set(u32::from_le_bytes(word));
         }
     }
 
@@ -193,15 +190,15 @@ impl Engine {
     pub fn initialize(&mut self) -> Result<(), CcmpError> {
         self.loaded_key = None;
         let registers = self.registers();
-        registers.command_status.set(0);
+        registers.command_status().set(0);
         self.wait_status(|status| status & (1 << 12) == 0)?;
         registers
-            .init_port
+            .init_port()
             .set(0x8000_0000 | u32::from(MODE1_INIT_PAYLOAD[0]));
         for byte in &MODE1_INIT_PAYLOAD[1..] {
-            registers.init_port.set(u32::from(*byte));
+            registers.init_port().set(u32::from(*byte));
         }
-        registers.command_status.set(0x9000);
+        registers.command_status().set(0x9000);
         self.wait_status(|status| status & (1 << 12) == 0)
     }
 
@@ -251,7 +248,7 @@ impl Engine {
             self.loaded_key = None;
             self.wait_status(|status| status & (1 << 12) == 0)?;
             self.write_fifo_block(transfer.key);
-            registers.command_status.set(0x1100);
+            registers.command_status().set(0x1100);
             self.wait_status(|status| status & (1 << 13) != 0)?;
             if TRACE {
                 trace(9, self.status());
@@ -260,7 +257,7 @@ impl Engine {
         }
         self.write_fifo_block(&context);
         self.wait_status(|status| status & (1 << 12) == 0)?;
-        registers.command_status.set(0x1240);
+        registers.command_status().set(0x1240);
 
         self.wait_status(|status| status & (1 << 13) != 0)?;
         if TRACE {
@@ -268,7 +265,7 @@ impl Engine {
         }
         self.write_fifo_block(&aad_stream[..16]);
         self.wait_status(|status| status & (1 << 12) == 0)?;
-        registers.command_status.set(0x1403 - direction);
+        registers.command_status().set(0x1403 - direction);
 
         self.wait_status(|status| status & (1 << 13) != 0)?;
         if TRACE {
@@ -276,15 +273,15 @@ impl Engine {
         }
         self.write_fifo_block(&aad_stream[16..]);
         self.wait_status(|status| status & (1 << 12) == 0)?;
-        registers.command_status.set(tail - direction);
+        registers.command_status().set(tail - direction);
 
-        registers.source.set(payload_address);
-        registers.destination.set(payload_address);
-        registers.length.set(payload_length as u32);
+        registers.source().set(payload_address);
+        registers.destination().set(payload_address);
+        registers.length().set(payload_length as u32);
         if TRACE {
-            trace(14, registers.source.get());
-            trace(15, registers.destination.get());
-            trace(16, registers.length.get());
+            trace(14, registers.source().get());
+            trace(15, registers.destination().get());
+            trace(16, registers.length().get());
         }
         self.irqs = 0;
         self.completion_status = 0;
@@ -294,7 +291,7 @@ impl Engine {
         if TRACE {
             trace(12, self.status());
         }
-        registers.command_status.set(0x3008_1009 - direction);
+        registers.command_status().set(0x3008_1009 - direction);
         if TRACE {
             trace(13, self.status());
         }

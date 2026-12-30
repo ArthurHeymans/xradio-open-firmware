@@ -10,9 +10,8 @@
 //! FIQ, the MAC's event line, stays masked. It still ends a wait for
 //! interrupt, and the main loop drains the MAC event FIFO.
 
-use tock_registers::interfaces::{Readable, Writeable};
-use tock_registers::registers::{ReadOnly, ReadWrite, WriteOnly};
-use tock_registers::{register_bitfields, register_structs};
+use interrupt_controller::Interface as _;
+use tock_registers::{Mmio32, Read, Write, register_bitfields, register_map_mmio32};
 
 register_bitfields! {
     u32,
@@ -70,39 +69,38 @@ register_bitfields! {
     ],
 }
 
-register_structs! {
-    InterruptController {
+register_map_mmio32! {
+    interrupt_controller {
         /// Controller enable. Written 1 at reset.
-        (0x00 => control: WriteOnly<u32>),
+        0x00 => control: u32 { Write },
         /// Write one bits to acknowledge pending sources.
-        (0x04 => acknowledge: WriteOnly<u32, InterruptSources::Register>),
+        0x04 => acknowledge: InterruptSources::Register { Write },
         /// Written `BASE << 9`: an encoded word, not a CPU address.
-        (0x08 => vector_base: WriteOnly<u32>),
+        0x08 => vector_base: u32 { Write },
         /// Bit n lets source n reach the CPU.
-        (0x0c => enable: ReadWrite<u32, InterruptSources::Register>),
-        (0x10 => _reserved0),
+        0x0c => enable: InterruptSources::Register { Read, Write },
+        0x10 => _,
         /// Written all-ones at reset, together with an all-ones acknowledge.
         /// Function unknown.
-        (0x14 => clear_14: WriteOnly<u32>),
+        0x14 => clear_14: u32 { Write },
         /// The top byte selects the FIQ source: 22 (`0x16`), the MAC.
-        (0x18 => configuration: WriteOnly<u32, InterruptConfiguration::Register>),
-        (0x1c => _reserved1),
+        0x18 => configuration: InterruptConfiguration::Register { Write },
+        0x1c => _,
         /// Pending sources among the enabled ones.
-        (0x20 => pending: ReadOnly<u32, InterruptSources::Register>),
+        0x20 => pending: InterruptSources::Register { Read },
         /// Raw state of the sources, before the enable mask: the only way to
         /// see a source that is pending but disabled. Source 22, routed to
         /// FIQ, does not appear. The firmware does not read it.
-        (0x24 => raw_state: ReadOnly<u32, InterruptSources::Register>),
-        (0x28 => @END),
+        0x24 => raw_state: InterruptSources::Register { Read },
     }
 }
 
 const BASE: usize = 0x0a88_0000;
 
-fn controller() -> &'static InterruptController {
+fn controller() -> interrupt_controller::Real<Mmio32> {
     // SAFETY: the controller's registers live at BASE for the firmware's
     // lifetime; every access goes through volatile register reads/writes.
-    unsafe { &*(BASE as *const InterruptController) }
+    unsafe { interrupt_controller::Real::new(Mmio32::from_addr(BASE)) }
 }
 
 /// Sources the handler masked and recorded, not yet taken by their owner.
@@ -194,12 +192,12 @@ static RAISED: RaisedCell = RaisedCell::new();
 /// disabled and acknowledged, source 0x16 as FIQ.
 pub(crate) fn reset() {
     let controller = controller();
-    controller.configuration.set(0x1600_a037);
-    controller.clear_14.set(u32::MAX);
-    controller.acknowledge.set(u32::MAX);
-    controller.vector_base.set((BASE as u32) << 9);
-    controller.enable.set(0);
-    controller.control.set(1);
+    controller.configuration().set(0x1600_a037);
+    controller.clear_14().set(u32::MAX);
+    controller.acknowledge().set(u32::MAX);
+    controller.vector_base().set((BASE as u32) << 9);
+    controller.enable().set(0);
+    controller.control().set(1);
 }
 
 /// Lets `irq` interrupt the CPU.
@@ -212,7 +210,7 @@ pub(crate) fn enable(irq: u32) {
 pub(crate) fn rearm(sources: u32) {
     critical_section::with(|_| {
         let controller = controller();
-        controller.enable.set(controller.enable.get() | sources);
+        controller.enable().set(controller.enable().get() | sources);
     });
 }
 
@@ -226,16 +224,16 @@ pub(crate) fn take(sources: u32) -> u32 {
     // them: if an IRQ fires between the two reads, `_irq_handler` sets the
     // bit in `RAISED`, so both being zero guarantees nothing in `sources` is
     // pending or recorded.
-    let quick_pending = controller.pending.get() & sources;
+    let quick_pending = controller.pending().get() & sources;
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     let quick_raised = RAISED.load() & sources;
     if (quick_pending | quick_raised) == 0 {
         return 0;
     }
     critical_section::with(|_| {
-        let pending = controller.pending.get() & sources;
+        let pending = controller.pending().get() & sources;
         if pending != 0 {
-            controller.acknowledge.set(pending);
+            controller.acknowledge().set(pending);
         }
         let raised = RAISED.load();
         let taken = raised & sources;
@@ -252,16 +250,16 @@ pub(crate) fn take(sources: u32) -> u32 {
 /// separate device-level level line before re-enabling.
 pub(crate) fn take_and_rearm(sources: u32) -> u32 {
     let controller = controller();
-    let quick_pending = controller.pending.get() & sources;
+    let quick_pending = controller.pending().get() & sources;
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     let quick_raised = RAISED.load() & sources;
     if (quick_pending | quick_raised) == 0 {
         return 0;
     }
     critical_section::with(|_| {
-        let pending = controller.pending.get() & sources;
+        let pending = controller.pending().get() & sources;
         if pending != 0 {
-            controller.acknowledge.set(pending);
+            controller.acknowledge().set(pending);
         }
         let raised = RAISED.load();
         let taken = raised & sources;
@@ -271,7 +269,7 @@ pub(crate) fn take_and_rearm(sources: u32) -> u32 {
         }
         let result = taken | pending;
         if result != 0 {
-            controller.enable.set(controller.enable.get() | result);
+            controller.enable().set(controller.enable().get() | result);
         }
         result
     })
@@ -284,7 +282,7 @@ pub(crate) fn raised() -> bool {
 
 /// Acknowledges sources the handler never saw. Only for sleep.
 pub(crate) fn acknowledge(sources: u32) {
-    controller().acknowledge.set(sources);
+    controller().acknowledge().set(sources);
 }
 
 /// Called in IRQ mode, on the IRQ stack, with IRQ and FIQ masked
@@ -293,9 +291,11 @@ pub(crate) fn acknowledge(sources: u32) {
 #[unsafe(no_mangle)]
 extern "C" fn _irq_handler() {
     let controller = controller();
-    let pending = controller.pending.get();
-    controller.enable.set(controller.enable.get() & !pending);
-    controller.acknowledge.set(pending);
+    let pending = controller.pending().get();
+    controller
+        .enable()
+        .set(controller.enable().get() & !pending);
+    controller.acknowledge().set(pending);
     // SAFETY: CPU hardware masks IRQ on IRQ exception entry and never re-enables
     // it inside `_irq_handler`, so no concurrent writer can race on `RAISED`.
     unsafe { RAISED.store(RAISED.load() | pending) };

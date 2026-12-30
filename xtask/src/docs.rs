@@ -1,4 +1,4 @@
-//! Render the subset of the tock-registers layout grammar used by XR819.
+//! Render the subset of the `register_map!` layout grammar used by XR819.
 //! Parse Rust syntax (including ARM-only items); never derive register widths from gaps.
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::BTreeMap, fmt::Write, fs, path::Path};
@@ -90,64 +90,93 @@ fn hex_grouped(v: u32) -> String {
 fn hex32(v: u32) -> String {
     format!("0x{:04x}_{:04x}", v >> 16, v & 0xffff)
 }
+/// One register, or an array of registers or of another block.
 struct Field {
     offset: u32,
     name: String,
     ty: Type,
+    /// `None` for a reference to another block, which has its own.
+    access: Option<&'static str>,
     doc: String,
 }
 struct Block {
-    name: String,
+    /// The generated module.
+    module: String,
     fields: Vec<Field>,
-    size: u32,
+    /// Where explicitly sized padding at the end puts the end of the block.
+    padded_end: Option<u32>,
+}
+/// The manual's name for a register block: `rx_dma` -> `RxDma`.
+fn block_name(module: &str) -> String {
+    module
+        .split('_')
+        .map(|word| word[..1].to_uppercase() + &word[1..])
+        .collect()
+}
+/// The operations of a register, `{ Read, Write }`.
+fn access(input: ParseStream<'_>) -> syn::Result<&'static str> {
+    let content;
+    braced!(content in input);
+    let operations = Punctuated::<Ident, Token![,]>::parse_terminated(&content)?;
+    let has = |name| operations.iter().any(|operation| operation == name);
+    match (operations.len(), has("Read"), has("Write")) {
+        (2, true, true) => Ok("RW"),
+        (1, true, false) => Ok("RO"),
+        (1, false, true) => Ok("WO"),
+        _ => Err(content.error("unsupported register operations")),
+    }
+}
+/// The doc comments in front of a block or a field. Any other attribute, such
+/// as `#[aliased]` or `#[bus(..)]`, changes the layout in ways the tables
+/// would not show.
+fn docs_only(input: ParseStream<'_>) -> syn::Result<Vec<Attribute>> {
+    let attrs = input.call(Attribute::parse_outer)?;
+    match attrs.iter().find(|a| !a.path().is_ident("doc")) {
+        Some(a) => Err(syn::Error::new_spanned(a, "unsupported register attribute")),
+        None => Ok(attrs),
+    }
 }
 impl Parse for Block {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        input.call(Attribute::parse_outer)?;
+        docs_only(input)?;
         input.parse::<Visibility>()?;
-        let name = input.parse::<Ident>()?.to_string();
+        let module = input.parse::<Ident>()?.to_string();
         let rows;
         braced!(rows in input);
         let mut fields = Vec::new();
-        loop {
-            let attrs = rows.call(Attribute::parse_outer)?;
-            let row;
-            parenthesized!(row in rows);
-            let offset = row.parse::<LitInt>()?.base10_parse()?;
-            row.parse::<Token![=>]>()?;
-            if row.peek(Token![@]) {
-                row.parse::<Token![@]>()?;
-                if row.parse::<Ident>()? != "END" || !row.is_empty() {
-                    return Err(row.error("expected @END"));
+        let mut padded_end = None;
+        while !rows.is_empty() {
+            let attrs = docs_only(&rows)?;
+            let offset: u32 = rows.parse::<LitInt>()?.base10_parse()?;
+            rows.parse::<Token![=>]>()?;
+            padded_end = None;
+            if rows.parse::<Option<Token![_]>>()?.is_some() {
+                if rows.parse::<Option<Token![:]>>()?.is_some() {
+                    padded_end = Some(offset + rows.parse::<LitInt>()?.base10_parse::<u32>()?);
                 }
-                let _ = rows.parse::<Option<Token![,]>>()?;
-                if !rows.is_empty() {
-                    return Err(rows.error("field after @END"));
-                }
-                return Ok(Block {
-                    name,
-                    fields,
-                    size: offset,
-                });
-            }
-            row.parse::<Visibility>()?;
-            let field = row.parse::<Ident>()?.to_string();
-            if row.peek(Token![:]) {
-                row.parse::<Token![:]>()?;
+            } else {
+                let name = rows.parse::<Ident>()?.to_string();
+                rows.parse::<Token![:]>()?;
                 fields.push(Field {
                     offset,
-                    name: field,
-                    ty: row.parse()?,
+                    name,
+                    ty: rows.parse()?,
+                    access: rows
+                        .peek(syn::token::Brace)
+                        .then(|| access(&rows))
+                        .transpose()?,
                     doc: doc(&attrs),
                 });
-            } else if !field.starts_with('_') {
-                return Err(row.error("untyped non-padding field"));
             }
-            if !row.is_empty() {
-                return Err(row.error("unsupported register field"));
+            if !rows.is_empty() {
+                rows.parse::<Token![,]>()?;
             }
-            rows.parse::<Token![,]>()?;
         }
+        Ok(Block {
+            module,
+            fields,
+            padded_end,
+        })
     }
 }
 /// `register_bitfields!` or `tock_registers::register_bitfields!`.
@@ -179,12 +208,12 @@ impl Model {
     fn add(&mut self, path: &str, src: &str) -> Result<()> {
         for item in syn::parse_file(src)?.items {
             match item {
-                Item::Macro(m) if macro_named(&m, "register_structs") => {
+                Item::Macro(m) if macro_named(&m, "register_map_mmio32") => {
                     for block in m
                         .mac
                         .parse_body_with(Punctuated::<Block, Token![,]>::parse_terminated)?
                     {
-                        let key = block.name.clone();
+                        let key = block_name(&block.module);
                         ensure!(
                             self.layouts.insert(key, (block, path.into())).is_none(),
                             "duplicate register layout in {path}"
@@ -210,72 +239,78 @@ impl Model {
         }
         Ok(())
     }
-    fn shape(&self, ty: &Type) -> Result<Shape> {
-        match ty {
-            Type::Array(a) => {
-                let count = number(&a.len).context("expected literal array length")?;
-                let element = self.shape(&a.elem)?;
-                Ok(Shape {
-                    text: format!("{count} × {}", element.text),
-                    size: count
-                        .checked_mul(element.size)
-                        .context("array size overflow")?,
-                    bits: element.bits,
-                })
-            }
-            Type::Path(p) => {
-                let seg = p.path.segments.last().context("empty field type")?;
-                let name = seg.ident.to_string();
-                if let Some((block, _)) = self.layouts.get(&name) {
-                    return Ok(Shape {
-                        text: format!("[{name}](#{})", anchor(&name)),
-                        size: block.size,
-                        bits: None,
-                    });
-                }
-                let access = match name.as_str() {
-                    "ReadWrite" => "RW",
-                    "ReadOnly" => "RO",
-                    "WriteOnly" => "WO",
-                    _ => bail!("unknown register type {name}"),
-                };
-                let syn::PathArguments::AngleBracketed(args) = &seg.arguments else {
-                    bail!("missing register width")
-                };
-                let mut args = args.args.iter();
-                let Some(syn::GenericArgument::Type(Type::Path(t))) = args.next() else {
-                    bail!("missing register width")
-                };
-                let id = t.path.get_ident().context("missing register width")?;
-                let size = match id.to_string().as_str() {
-                    "u32" => 4,
-                    "u16" => 2,
-                    "u8" => 1,
-                    _ => bail!("unsupported register width {id}"),
-                };
-                // `ReadWrite<u32, Group::Register>` names the bitfield group.
-                let bits = match args.next() {
-                    Some(syn::GenericArgument::Type(Type::Path(g))) => {
-                        let segs = &g.path.segments;
-                        ensure!(
-                            segs.len() == 2 && segs[1].ident == "Register",
-                            "expected Group::Register"
-                        );
-                        let group = segs[0].ident.to_string();
-                        ensure!(self.bits.contains_key(&group), "missing bitfield {group}");
-                        Some(group)
-                    }
-                    None => None,
-                    _ => bail!("unsupported register argument"),
-                };
-                Ok(Shape {
-                    text: format!("{id} {access}"),
-                    size,
-                    bits,
-                })
-            }
-            _ => bail!("unsupported field type"),
+    /// The block a field of type `ty` refers to.
+    fn referenced(&self, ty: &Type) -> Option<(String, &Block)> {
+        let Type::Path(p) = ty else { return None };
+        let name = block_name(&p.path.get_ident()?.to_string());
+        let (block, _) = self.layouts.get(&name)?;
+        Some((name, block))
+    }
+    fn size(&self, block: &Block) -> Result<u32> {
+        if let Some(end) = block.padded_end {
+            return Ok(end);
         }
+        let last = block.fields.last().context("empty register block")?;
+        last.offset
+            .checked_add(self.shape(&last.ty, last.access)?.size)
+            .context("block size overflow")
+    }
+    fn shape(&self, ty: &Type, access: Option<&str>) -> Result<Shape> {
+        if let Type::Array(a) = ty {
+            ensure!(!matches!(*a.elem, Type::Array(_)), "nested register array");
+            // The register index goes one level into an array of blocks.
+            if access.is_none()
+                && let Some((name, block)) = self.referenced(&a.elem)
+            {
+                ensure!(
+                    block.fields.iter().all(|f| !matches!(f.ty, Type::Array(_))),
+                    "array inside {name}, itself in an array"
+                );
+            }
+            let count = number(&a.len).context("expected literal array length")?;
+            let element = self.shape(&a.elem, access)?;
+            return Ok(Shape {
+                text: format!("{count} × {}", element.text),
+                size: count
+                    .checked_mul(element.size)
+                    .context("array size overflow")?,
+                bits: element.bits,
+            });
+        }
+        let Some(access) = access else {
+            let (name, block) = self
+                .referenced(ty)
+                .context("field is neither a register nor a known block")?;
+            return Ok(Shape {
+                text: format!("[{name}](#{})", anchor(&name)),
+                size: self.size(block)?,
+                bits: None,
+            });
+        };
+        let Type::Path(p) = ty else {
+            bail!("unsupported field type")
+        };
+        // `Group::Register` names a bitfield group, all of which are `u32`.
+        let segs = &p.path.segments;
+        let (width, bits) = if segs.len() == 2 && segs[1].ident == "Register" {
+            let group = segs[0].ident.to_string();
+            ensure!(self.bits.contains_key(&group), "missing bitfield {group}");
+            ("u32".to_owned(), Some(group))
+        } else {
+            let width = p.path.get_ident().context("missing register width")?;
+            (width.to_string(), None)
+        };
+        let size = match width.as_str() {
+            "u32" => 4,
+            "u16" => 2,
+            "u8" => 1,
+            _ => bail!("unsupported register width {width}"),
+        };
+        Ok(Shape {
+            text: format!("{width} {access}"),
+            size,
+            bits,
+        })
     }
     fn table(&self, name: &str, base: Option<u32>) -> Result<String> {
         let (block, path) = self
@@ -288,13 +323,17 @@ impl Model {
         );
         let mut last = 0;
         for f in &block.fields {
-            let shape = self.shape(&f.ty)?;
+            // The register index lists the registers of an array of blocks only.
+            ensure!(
+                f.access.is_some() || matches!(f.ty, Type::Array(_)),
+                "single block inside {name}"
+            );
+            let shape = self.shape(&f.ty, f.access)?;
             ensure!(
                 shape.size > 0 && f.offset >= last,
                 "overlapping fields in {name}"
             );
             last = f.offset.checked_add(shape.size).context("field overflow")?;
-            ensure!(last <= block.size, "field exceeds {name}");
             let address = if let Some(b) = base {
                 format!(
                     "`{}`",
@@ -316,8 +355,9 @@ impl Model {
         }
         writeln!(
             out,
-            "{{: .registers}}\n\n<p class=\"source\">Source: <a href=\"{REPOSITORY}/{path}\"><code>{name}</code></a> · {} bytes{}</p>",
-            block.size,
+            "{{: .registers}}\n\n<p class=\"source\">Source: <a href=\"{REPOSITORY}/{path}\"><code>{}</code></a> · {} bytes{}</p>",
+            block.module,
+            self.size(block)?,
             if base.is_some() {
                 ""
             } else {
@@ -438,7 +478,7 @@ pub fn generate(root: &Path) -> Result<()> {
             dir.join(format!("{name}.md")),
             model.table(name, Some(addr))?,
         )?;
-        let size = model.layouts[name].0.size;
+        let size = model.size(&model.layouts[name].0)?;
         index.retain(|w| w.base != addr);
         index.push(values::Window {
             base: addr,
@@ -447,7 +487,7 @@ pub fn generate(root: &Path) -> Result<()> {
             page: page.into(),
         });
     }
-    let relative = ["Descriptor", "SlotHeader"];
+    let relative = ["Descriptor", "SlotHeader", "Trailer"];
     for name in relative {
         fs::write(dir.join(format!("{name}.md")), model.table(name, None)?)?;
     }
@@ -540,28 +580,21 @@ pub fn generate(root: &Path) -> Result<()> {
                 continue;
             };
             let count = number(&a.len).context("array length")?;
-            let stride = model.shape(&a.elem)?.size;
+            let stride = model.shape(&a.elem, f.access)?.size;
             // An array of a layout, such as the HIF descriptors: one row per
             // word of every element, linked to the element's own field.
-            let inner = match &*a.elem {
-                Type::Path(p) => p
-                    .path
-                    .get_ident()
-                    .and_then(|i| model.layouts.get(&i.to_string()))
-                    .map(|(b, _)| b),
-                _ => None,
-            };
+            let inner = model.referenced(&a.elem);
             for i in 0..count {
                 let at = base + f.offset + i * stride;
                 let label = format!("{}[{i}]", f.name.to_uppercase());
-                match inner {
-                    Some(element) => {
+                match &inner {
+                    Some((element_name, element)) => {
                         for e in &element.fields {
                             registers.push((
                                 at + e.offset,
                                 format!("{label}.{}", e.name.to_uppercase()),
                                 title.to_owned(),
-                                row(&element.name, &e.name),
+                                row(element_name, &e.name),
                             ));
                         }
                     }
@@ -660,44 +693,52 @@ pub fn generate(root: &Path) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn arrays_gaps_and_conditional_macros() {
+    fn arrays_of_blocks_and_padding() {
         let mut m = Model::default();
-        m.add("source.rs","#[cfg(target_arch=\"arm\")] register_structs!{D{(0=>x:ReadOnly<u16>),(2=>_reserved),(8=>@END)}, T{(0=>a:[D;3]),(24=>v:ReadWrite<u32>),(28=>@END)}}").unwrap();
-        let t = m.table("T", Some(0x1000)).unwrap();
-        assert!(t.contains("3 × [D](#d)"));
-        assert!(t.contains("0x0000_1018"));
-        assert!(m.table("D", None).unwrap().contains("2 B"));
+        m.add(HIF, include_str!("../../src/hif.rs")).unwrap();
+        m.add("src/radio.rs", include_str!("../../src/radio.rs"))
+            .unwrap();
+        let t = m.table("HifShared", Some(0x1000)).unwrap();
+        assert!(t.contains("4 × [Descriptor](#descriptor)"), "{t}");
+        assert!(t.contains("0x0000_1040"), "{t}");
+        // `slot_header` ends in padding, `rx_shared` in an array of blocks.
+        assert_eq!(m.size(&m.layouts["SlotHeader"].0).unwrap(), 0x20);
+        assert_eq!(m.size(&m.layouts["RxShared"].0).unwrap(), 0x100);
     }
     #[test]
-    fn unknown_fields_fail() {
-        let mut m = Model::default();
-        m.add("s", "register_structs!{D{(0=>x:Unknown),(4=>@END)}}")
-            .unwrap();
-        assert!(m.table("D", None).is_err());
+    fn what_the_tables_cannot_show_fails() {
+        for blocks in [
+            "d { 0 => x: unknown }",
+            "d { 0 => x: [[u32; 2]; 2] { Read } }",
+            "d { 0 => x: u32 { Read, Poke } }",
+            "d { #[aliased] 0 => x: u32 { Read } }",
+            "d { 0 => x: [e; 2] }, e { 0 => y: [u16; 2] { Read } }",
+        ] {
+            let mut m = Model::default();
+            let source = format!("register_map_mmio32! {{ {blocks} }}");
+            let result = m.add("s", &source).and_then(|()| m.table("D", None));
+            assert!(result.is_err(), "{blocks}");
+        }
     }
     #[test]
     fn documented_fields_link_their_bits() {
         let mut m = Model::default();
-        m.add(
-            "s",
-            "register_bitfields![u32, Ctl [ /// Go.\n ON OFFSET(0) NUMBITS(1) [] ]];
-             register_structs!{D{ /// Start here.\n (0=>c:ReadWrite<u32, Ctl::Register>),(4=>@END)}}",
-        )
-        .unwrap();
-        let t = m.table("D", Some(0)).unwrap();
-        assert!(t.contains("[`C`](#ctl-bits)"), "{t}");
-        assert!(t.contains("<span id=\"d-c\"></span>"), "{t}");
-        assert!(t.contains("| Start here. |"), "{t}");
-        let mut pipes = Model::default();
-        pipes
-            .add(
-                "s",
-                "register_structs!{D{ /// `a | b` or c|d\n (0=>c:ReadWrite<u32>),(4=>@END)}}",
-            )
-            .unwrap();
-        let t = pipes.table("D", Some(0)).unwrap();
-        assert!(t.contains("<code>a &#124; b</code> or c\\|d"), "{t}");
-        assert!(m.bits["Ctl"].contains("Go."));
+        m.add(IRQ, include_str!("../../src/interrupts.rs")).unwrap();
+        let t = m.table("InterruptController", Some(0)).unwrap();
+        assert!(t.contains("[`PENDING`](#interrupt-sources-bits)"), "{t}");
+        assert!(
+            t.contains("<span id=\"interrupt-controller-pending\"></span>"),
+            "{t}"
+        );
+        assert!(
+            t.contains("| Pending sources among the enabled ones. |"),
+            "{t}"
+        );
+    }
+    #[test]
+    fn pipes_in_doc_comments_do_not_split_the_cell() {
+        let attr: Attribute = syn::parse_quote!(#[doc = " `a | b` or c|d"]);
+        assert_eq!(doc(&[attr]), "<code>a &#124; b</code> or c\\|d");
     }
     #[test]
     fn hand_rows_parse_offsets_ranges_and_quotes() {

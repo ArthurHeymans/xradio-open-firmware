@@ -24,8 +24,10 @@ Every slot starts with a `0x20`-byte header. The frame follows it directly and i
 |---|---|
 | `0x00` | Slot header, above |
 | `0x20` | The 802.11 frame, `LENGTH` octets including the FCS |
-| `0x20 + align4(LENGTH)` | Receive trailer: rate index at `+0x06`, RCPI at `+0x07` |
+| `0x20 + align4(LENGTH)` | Receive trailer, below |
 {: .compact}
+
+{% include registers/Trailer.md %}
 
 `RX_TSF` was measured on beacons: it holds the TSF at the start of the frame, so a beacon's own timestamp is later by its airtime.
 

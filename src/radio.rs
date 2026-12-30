@@ -13,12 +13,14 @@
 use crate::crypto::{Crypto, Job, RxKeyEpoch, Started};
 use crate::frame::{BlockAckRequest, Header, QosData};
 use crate::packet_ram;
+use crate::platform::rx_dma::Interface as _;
 use crate::rx_ba::RxBlockAck;
 pub use crate::rx_model::RxToken;
 use crate::rx_model::{ReleaseAction, RxRing};
-use tock_registers::interfaces::{Readable, Writeable};
-use tock_registers::register_structs;
-use tock_registers::registers::{ReadOnly, ReadWrite};
+use core::ptr::NonNull;
+use slot_header::Interface as _;
+use tock_registers::{Mmio32, Read, Span, Write, register_map_mmio32};
+use trailer::Interface as _;
 
 const FIFO_SIZE: u32 = packet_ram::RX_FIFO_LOGICAL_SIZE as u32;
 // Vendor `rxfifo_off_to_addr()` wraps slot starts at 0x7000, but the current
@@ -35,76 +37,83 @@ fn fifo_base() -> usize {
 }
 
 fn dma_producer() -> u32 {
-    crate::platform::rx_dma().producer.get()
+    crate::platform::rx_dma().producer().get()
 }
 
 fn set_dma_consumer(offset: u32) {
-    crate::platform::rx_dma().consumer.set(offset);
+    crate::platform::rx_dma().consumer().set(offset);
 }
 
-register_structs! {
+register_map_mmio32! {
     /// The header packet DMA writes in front of each received frame. The
     /// frame follows at 0x20 (its length counts the FCS), then the receive
     /// trailer at the next word boundary.
-    SlotHeader {
+    slot_header {
         /// `0x00aa_55ff` in a valid slot. The firmware writes it at the
         /// producer when it repairs a damaged tail slot, and clears it when
         /// it releases the slot.
-        (0x00 => magic: ReadWrite<u32>),
+        0x00 => magic: u32 { Read, Write },
         /// Offset of the next slot, written by the firmware when it claims
         /// this one.
-        (0x04 => next: ReadWrite<u32>),
+        0x04 => next: u32 { Read, Write },
         /// On release the firmware writes `0xcccc_cc00`, keeping the low
         /// byte.
-        (0x08 => state: ReadWrite<u32>),
-        (0x0c => _reserved0),
+        0x08 => state: u32 { Read, Write },
+        0x0c => _,
         /// Low word of the TSF at the start of the frame.
-        (0x14 => rx_tsf: ReadOnly<u32>),
+        0x14 => rx_tsf: u32 { Read },
         /// Frame length in octets, including the FCS.
-        (0x18 => length: ReadOnly<u16>),
-        (0x1a => _reserved1),
-        (0x20 => @END),
-    }
+        0x18 => length: u16 { Read },
+        0x1a => _: 6,
+    },
+
+    /// The MAC's receive status, at the word boundary after the frame.
+    trailer {
+        0x00 => _,
+        /// Rate index. The firmware reports anything above 21 as 0.
+        0x06 => rate: u8 { Read },
+        /// RCPI. The firmware reports 0 as 1.
+        0x07 => rcpi: u8 { Read },
+    },
 }
 
-/// The MAC's receive status after a frame.
-#[repr(C)]
-struct Trailer {
-    _reserved: [u8; 6],
-    rate: ReadOnly<u8>,
-    rcpi: ReadOnly<u8>,
+const SLOT_HEADER_SIZE: usize = <slot_header::Real<Mmio32> as Span>::SIZE;
+
+/// The bus address of a structure in the FIFO. The FIFO is linked memory, not
+/// MMIO, so its pointer needs the provenance `Mmio32::from_addr` leaves out.
+fn fifo_bus(address: usize) -> Mmio32 {
+    let pointer = core::ptr::with_exposed_provenance_mut(address);
+    // SAFETY: packet RAM does not start at address 0.
+    Mmio32::new(unsafe { NonNull::new_unchecked(pointer) })
 }
 
-const _: () = {
-    assert!(core::mem::offset_of!(Trailer, rate) == 6);
-    assert!(core::mem::offset_of!(Trailer, rcpi) == 7);
-    assert!(size_of::<Trailer>() == 8);
-};
+fn slot_address(offset: u32) -> usize {
+    fifo_base() + normalize_offset(offset) as usize
+}
 
 /// The slot at FIFO `offset`. A slot past the producer holds whatever packet
 /// DMA left there; callers check the magic and length before trusting it.
-fn slot(offset: u32) -> &'static SlotHeader {
+fn slot(offset: u32) -> slot_header::Real<Mmio32> {
     // SAFETY: `normalize_offset` keeps the header inside the FIFO window of
     // packet RAM, which is always mapped; its fields are registers, accessed
     // volatilely only.
-    unsafe { &*((fifo_base() + normalize_offset(offset) as usize) as *const SlotHeader) }
+    unsafe { slot_header::Real::new(fifo_bus(slot_address(offset))) }
 }
 
-impl SlotHeader {
-    fn frame_address(&self) -> usize {
-        core::ptr::from_ref(self) as usize + size_of::<Self>()
-    }
+/// The frame in the slot at FIFO `offset`.
+fn frame_address(offset: u32) -> usize {
+    slot_address(offset) + SLOT_HEADER_SIZE
 }
 
 /// The trailer after the frame of `length` octets (with FCS) in the slot at
 /// `offset`, if the slot fits the packet RAM.
-fn trailer(offset: u32, length: u16) -> Option<&'static Trailer> {
+fn trailer(offset: u32, length: u16) -> Option<trailer::Real<Mmio32>> {
     if !slot_data_fits_packet_ram(offset, length) {
         return None;
     }
-    let address = (slot(offset).frame_address() + usize::from(length) + 3) & !3;
+    let address = (frame_address(offset) + usize::from(length) + 3) & !3;
     // SAFETY: the check above keeps the trailer inside the FIFO storage.
-    Some(unsafe { &*(address as *const Trailer) })
+    Some(unsafe { trailer::Real::new(fifo_bus(address)) })
 }
 
 /// The frame of a claimed slot.
@@ -241,7 +250,7 @@ const fn pending_release_state(value: u32) -> u32 {
 
 // Used by the vendor-shaped resync scan in every build, not just diagnostics.
 fn fifo_word(offset: u32) -> u32 {
-    slot(offset).magic.get()
+    slot(offset).magic().get()
 }
 
 /// Shared lookahead/dedup state, independent of packet-RAM access.
@@ -400,7 +409,7 @@ impl Fifo {
                     break;
                 }
             }
-            let slot_length = slot(candidate).length.get();
+            let slot_length = slot(candidate).length().get();
             let next = next_offset(candidate, slot_length);
             if slot_length >= 4
                 && usize::from(slot_length) <= MAX_FRAME_LEN + 4
@@ -415,13 +424,13 @@ impl Fifo {
         }
     }
 
-    fn release_head_slot(&mut self, slot: &SlotHeader, next: u32, low_state: u32) {
+    fn release_head_slot(&mut self, slot: slot_header::Real<Mmio32>, next: u32, low_state: u32) {
         // Preserve vendor `rxfifo_release_slot()` ordering: advance the
         // software release cursor, mark and clear the slot, then expose the
         // new consumer pointer to packet DMA.
         self.ring.set_release_offset(next);
-        slot.state.set(FIFO_RELEASED | low_state);
-        slot.magic.set(0);
+        slot.state().set(FIFO_RELEASED | low_state);
+        slot.magic().set(0);
         set_dma_consumer(next);
         self.diagnostics.released_slots = self.diagnostics.released_slots.wrapping_add(1);
     }
@@ -462,7 +471,7 @@ impl Fifo {
             crate::halt_always!();
         }
         let header = slot(slot_offset);
-        let value = header.state.get();
+        let value = header.state().get();
         let low = match self.ring.classify_release(&token, value) {
             ReleaseAction::AlreadyReleased | ReleaseAction::Pending => return,
             ReleaseAction::MarkPending { .. } => {
@@ -470,8 +479,8 @@ impl Fifo {
                 // Nothing reads `magic` after a slot is claimed; clearing it
                 // here guarantees no stale `FIFO_MAGIC` can mislead future
                 // resynchronization even if deferred resyncs overflow.
-                header.magic.set(0);
-                header.state.set(pending_release_state(value));
+                header.magic().set(0);
+                header.state().set(pending_release_state(value));
                 if let Some(target) = self.ring.finish_deferred_resync() {
                     set_dma_consumer(target);
                 }
@@ -484,7 +493,7 @@ impl Fifo {
             } => {
                 self.ring.record_token_released();
                 if normalize_first {
-                    header.state.set(pending_release_state(value));
+                    header.state().set(pending_release_state(value));
                 }
                 low_state
             }
@@ -494,13 +503,13 @@ impl Fifo {
         loop {
             while self.ring.release_offset() != self.ring.sweep_limit() {
                 let next_slot = slot(self.ring.release_offset());
-                let next_state = next_slot.state.get();
+                let next_state = next_slot.state().get();
                 if next_state & 0xffff_ff00 != 0xffff_ff00 {
                     break;
                 }
                 self.release_head_slot(
                     next_slot,
-                    normalize_offset(next_slot.next.get()),
+                    normalize_offset(next_slot.next().get()),
                     next_state & 0xff,
                 );
             }
@@ -542,7 +551,7 @@ impl crate::tx::aggregate::BlockAckLookahead for Fifo {
                     return None;
                 }
                 let header = slot(offset);
-                let length = header.length.get();
+                let length = header.length().get();
                 let next = next_offset(offset, length);
                 if length < 4
                     || usize::from(length) > MAX_FRAME_LEN + 4
@@ -552,7 +561,7 @@ impl crate::tx::aggregate::BlockAckLookahead for Fifo {
                     return None;
                 }
                 // SAFETY: packet DMA has finished the bounded slot before producer.
-                let frame = unsafe { frame_bytes(header.frame_address(), usize::from(length) - 4) };
+                let frame = unsafe { frame_bytes(frame_address(offset), usize::from(length) - 4) };
                 Some((next, crate::tx::ampdu::parse_block_ack(frame)))
             })
     }
@@ -649,8 +658,8 @@ impl Radio {
         self.fifo.ring.synchronize(0);
         self.fifo.block_ack = BlockAckCursor::new();
         let dma = crate::platform::rx_dma();
-        dma.consumer.set(0);
-        dma.control.set(dma.control.get());
+        dma.consumer().set(0);
+        dma.control().set(dma.control().get());
         self.fifo.diagnostics = ReceiveDiagnostics::default();
     }
 
@@ -1186,9 +1195,9 @@ fn claim_frame(
         }
 
         let header = slot(consumer);
-        let slot_length = header.length.get();
+        let slot_length = header.length().get();
         let available = available_bytes(consumer, producer);
-        if header.magic.get() != FIFO_MAGIC {
+        if header.magic().get() != FIFO_MAGIC {
             let next = next_offset(consumer, slot_length);
             let next_has_magic = fifo_word(next) == FIFO_MAGIC;
             if repairable_tail_slot(slot_length, available, next, producer, next_has_magic) {
@@ -1197,7 +1206,7 @@ fn claim_frame(
                 // exactly on the producer. Preserve that frame and rebuild the
                 // producer sentinel; `fifo.ring.claim(next)` below performs the
                 // single claim-cursor advance so `token.slot_offset == consumer`.
-                slot(next).magic.set(FIFO_MAGIC);
+                slot(next).magic().set(FIFO_MAGIC);
             } else {
                 fifo.diagnostics.bad_magic = fifo.diagnostics.bad_magic.wrapping_add(1);
                 crate::counters::bump(crate::counters::Counter::RxPacketErrors);
@@ -1225,17 +1234,17 @@ fn claim_frame(
 
         let frame_len = usize::from(slot_length) - 4;
         let next = next_offset(consumer, slot_length);
-        header.next.set(next);
-        header.state.set(claimed_slot_state(header.state.get()));
+        header.next().set(next);
+        header.state().set(claimed_slot_state(header.state().get()));
         let token = fifo.ring.claim(next);
 
-        let frame_address = header.frame_address();
+        let frame_address = frame_address(consumer);
         let Some(trailer) = trailer(consumer, slot_length) else {
             fifo.diagnostics.malformed_slots = fifo.diagnostics.malformed_slots.wrapping_add(1);
             fifo.release(token);
             continue;
         };
-        let rcpi = trailer.rcpi.get().max(1);
+        let rcpi = trailer.rcpi().get().max(1);
         // Vendor copies two adjacent descriptor bytes into the indication's rate
         // and RCPI fields (`annotated-main.c:13085-13125`: `param_1+0xe` -> +10,
         // `param_1+0xf` -> +11). Our RCPI is `trailer+7`, matching vendor's +0xf,
@@ -1251,7 +1260,7 @@ fn claim_frame(
         // silently discarding the frame. Measured cost of passing it through raw:
         // a continuous WARN storm from ieee80211_rx_list and association failing
         // at AUTHENTICATING because the unicast auth response never survived RX.
-        let rx_rate = match trailer.rate.get() {
+        let rx_rate = match trailer.rate().get() {
             rate @ 0..=21 => rate,
             _ => 0,
         };
@@ -1295,7 +1304,7 @@ fn claim_frame(
                 beacons.signal.on_beacon(rcpi);
                 // Timed from its start, not from when we got to it: its airtime
                 // and our latency vary.
-                power_save.on_beacon(frame, started_at(header.rx_tsf.get()));
+                power_save.on_beacon(frame, started_at(header.rx_tsf().get()));
                 if !beacons.filter.forward(frame) {
                     fifo.filtered();
                     fifo.release(token);

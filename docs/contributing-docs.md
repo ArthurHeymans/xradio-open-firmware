@@ -8,7 +8,7 @@ The manual is a Jekyll site in `docs/`, built by GitHub Pages. Pull requests bui
 
 | What | Source of truth | Edit |
 |---|---|---|
-| Register tables, bit diagrams, offsets, widths | `register_structs!` and `register_bitfields!` declarations under `src/` | The Rust declaration and its doc comments |
+| Register tables, bit diagrams, offsets, widths | `register_map_mmio32!` and `register_bitfields!` declarations under `src/` | The Rust declaration and its doc comments |
 | Register descriptions in those tables | `///` doc comments on fields and bitfields | The Rust doc comment |
 | Memory map of typed blocks | Base constants and `RegisterWindow` statics | `src/platform.rs`, `src/mmio.rs` |
 | Loader register writes | `VENDOR_REGISTER_INITIALIZATION` in `src/loader.rs` | The Rust table |
@@ -39,8 +39,8 @@ cd docs && jekyll serve --baseurl ""
 
 ## Adding a register block
 
-1. Declare its layout with `register_structs!`, and its known bits with `register_bitfields!`, attaching each group to its register as `ReadWrite<u32, Group::Register>`. Use `ReadOnly` or `WriteOnly` when the firmware only reads or only writes a register: the Type column shows it. Document fields and bits with `///` comments.
-2. Connect the layout to its base-address constant in `BLOCKS` in `xtask/src/docs.rs`.
+1. Declare its layout with `register_map_mmio32!`, and its known bits with `register_bitfields!`, attaching each group to its register as `Group::Register { Read, Write }`. List only `Read` or only `Write` when the firmware only reads or only writes a register: the Type column shows it. Document fields and bits with `///` comments.
+2. Connect the layout to its base-address constant in `BLOCKS` in `xtask/src/docs.rs`, where the block `rx_dma` is called `RxDma`, as everywhere in the manual.
 3. Include the fragments on the block's page: `{% raw %}{% include registers/Block.md %}{% endraw %}` for the table, and one include per bitfield group under a heading named after the register. The register table links to the diagram's anchor, `#group-name-bits`.
 4. Add the page's URL to `docs/_data/navigation.yml`. The sidebar shows the page's `title` (or `nav_title`), and its order is also the order of the previous and next links.
 
