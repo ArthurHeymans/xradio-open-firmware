@@ -1,4 +1,4 @@
-//! XR819 initialization data: the AES engine start-up stream and the PHY
+//! XR819 initialization data: the AES engine's program and the PHY
 //! tables the bootloader copies.
 
 #[rustfmt::skip]

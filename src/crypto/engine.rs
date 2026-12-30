@@ -100,14 +100,14 @@ register_map_mmio32! {
         0x00 => command_status: AesStatus::Register { Read, Write },
         /// Little-endian key, CCM context and AAD words.
         0x04 => fifo: u32 { Write },
-        /// Initialization stream; see the start-up self-test.
+        /// Program upload, one byte per word; bit 31 marks the first.
         0x08 => init_port: u32 { Write },
         0x0c => _,
         /// DMA source, `cpu & 0xf6ff_ffff`.
         0x10 => source: u32 { Read, Write },
         /// DMA destination, same encoding.
         0x14 => destination: u32 { Read, Write },
-        /// Payload length in octets, excluding CCMP header and MIC.
+        /// Payload length in octets, excluding CCMP header and MIC; 16 bits.
         0x18 => length: u32 { Read, Write },
     }
 }
@@ -186,7 +186,8 @@ impl Engine {
         }
     }
 
-    /// Stream the vendor mode-1 initialization payload; its internal format is unknown.
+    /// Upload the engine's program. `docs/reference/aes-microcode.md` describes
+    /// its instruction set.
     pub fn initialize(&mut self) -> Result<(), CcmpError> {
         self.loaded_key = None;
         let registers = self.registers();

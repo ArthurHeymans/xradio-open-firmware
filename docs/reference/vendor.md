@@ -56,6 +56,16 @@ The vendor writes nine words in the PHY window, after subsystem initialization a
 
 The vendor queues AES work through a transfer-class table in DTCM at `0x0400_0804`. Classes 6 (flags `0x84`) and 7 (flags `0x80`) are CCMP encryption and decryption; classes 8 to 10 serve protected management frames and BIP. The vendor completion handler clears the global owner, checks status bit 0 for classes 6 to 9, moves the descriptor to a deferred-completion list, starts the next queued operation and runs callbacks outside interrupt context.
 
+## AES programs
+
+The vendor image contains two [AES engine programs](aes-microcode.html), and a search of the whole image for the engine's program format found no others. `hif_start_next_xfer`, `0x0000_e978`, uploads the one a transfer class needs.
+
+| Program | Location | Upload routine |
+|---|---|---|
+| AES | DTCM `0x0400_0830`, 430 bytes | `0x0001_5fe0` |
+| SMS4 | DTCM `0x0400_09de`, 330 bytes | `0x0001_6012` |
+{: .compact}
+
 ## Where the firmware touches each MAC offset
 
 Generated from the constant offsets that functions in [`src/mac.rs`](https://github.com/ArthurHeymans/xradio-open-firmware/blob/main/src/mac.rs) pass to `mac_register`. An entry records that the function selects the address, not whether it reads or writes it. Computed slot addresses and accesses from other modules are not included.

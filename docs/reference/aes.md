@@ -2,7 +2,7 @@
 title: AES/CCMP engine
 description: The XR819 AES engine at 0x09c5_0000, its command words, AAD format and transfer classes.
 ---
-The AES engine at `0x09c5_0000` performs CCMP. Keys, the CCM context and the additional authenticated data (AAD) go through a FIFO; the frame payload moves through packet RAM by DMA. The engine handles one transfer at a time.
+The AES engine at `0x09c5_0000` performs CCMP. It runs a [program](aes-microcode.html) that the firmware uploads at start-up. Keys, the CCM context and the additional authenticated data (AAD) go through a FIFO; the frame payload moves through packet RAM by DMA. The engine handles one transfer at a time.
 
 ## Registers
 
@@ -11,6 +11,8 @@ The AES engine at `0x09c5_0000` performs CCMP. Keys, the CCM context and the add
 ### COMMAND_STATUS
 
 {% include registers/AesStatus.md %}
+
+The registers repeat every `0x20` bytes.
 
 ## Command words
 
@@ -27,7 +29,7 @@ Each stage writes its input words to `FIFO`, then a command to `COMMAND_STATUS`.
 | `0x140b` / `0x140a` | AAD tail, 30-byte AAD | Four addresses, QoS; TX / RX |
 | `0x3008_1009` | Start encryption | Length already in `LENGTH`; encrypts in place when source and destination are equal |
 | `0x3008_1008` | Start decryption | The firmware decrypts in place, with source equal to destination |
-| `0x9000` | Initialize | After the 430-byte stream through `INIT_PORT` |
+| `0x9000` | Start the program | After its upload through `INIT_PORT` |
 
 Every receive command is the transmit command minus one.
 
@@ -49,14 +51,14 @@ In the frame control the firmware clears Retry, Power Management and More Data; 
 
 ## Completion
 
-Completion arrives on IRQ 18 or IRQ 20. For a decryption, `AUTH_OK` then reports the MIC check. The engine runs one transfer at a time, and the firmware queues the rest.
+The firmware accepts IRQ 18 or IRQ 20 as completion; both directions have been seen to raise only IRQ 20. `BUSY` can clear briefly inside a transfer, so it does not mark completion. For a decryption, `AUTH_OK` then reports the MIC check. The engine runs one transfer at a time, and the firmware queues the rest.
 
 ## Start-up self-test
 
 Right after the host handshake the firmware initializes the engine and checks it:
 
 1. Write `COMMAND_STATUS = 0` and wait for `BUSY` to clear.
-2. Stream the 430 initialization bytes to `INIT_PORT`, one byte per 32-bit write, with bit 31 set on the first.
+2. Upload the 430-byte [microprogram](aes-microcode.html#loading-and-starting) to `INIT_PORT`, one byte per 32-bit write, with bit 31 set on the first.
 3. Write `COMMAND_STATUS = 0x9000` and wait for `BUSY` to clear.
 4. Run a fixed frame through CCMP in HIF output buffer 0 and compare the result with one computed at build time.
 
