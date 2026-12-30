@@ -5,9 +5,9 @@
 //! Between commands R holds the next counter block, S the CBC-MAC so far and
 //! K the key. Each payload block takes two cipher runs, one for the
 //! keystream and one for the MAC. A result leaves the cipher when it is
-//! ready and is lost if its destination is not selected in time (43 cycles
+//! ready and is lost if its destination is not selected in time (46 cycles
 //! after the start), so code between a start and [`Op::CipherDone`] must stay
-//! short.
+//! short. `super::model` checks this on the host.
 
 /// Addresses are nine bits.
 const MAX_LEN: usize = 512;
@@ -163,7 +163,8 @@ enum Op {
     SubtractFromCounter,
     /// Status bits 3:0. Bit 0 is the MIC check, bit 3 asks for `Finish`.
     SetStatus,
-    /// Streams replace this many last bytes, by what `SetFill` says.
+    /// The next transfer replaces this many last bytes, by what `SetFill`
+    /// says.
     SetTail,
     /// What the replaced bytes are, whatever the buses carry: 0 for zero.
     /// 1 for R if A is zero or IN, and IN if A is R. 2 for the bank if B is
@@ -181,10 +182,9 @@ use Op::*;
 const SOURCE: &[Op] = &[
     At(Label::Stop), Wait,
 
-    // Subroutines. After a wait the last words are still moving for two
-    // cycles, which the return takes.
+    // Subroutines.
     At(Label::Pass), Stream, StreamDone, Return,
-    // The cipher reads X and K for six cycles.
+    // The cipher reads X in the four cycles from the fifth after its start.
     At(Label::Encrypt), StartCipher, Nop, Nop, Nop, Nop, Nop, Nop, Return,
     At(Label::Result), CipherDone, Return,
     // R = W rotated left by CNT bytes.

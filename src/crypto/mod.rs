@@ -8,8 +8,10 @@
 //! wait for the engine.
 
 mod engine;
-#[cfg(target_arch = "arm")]
+#[cfg(any(target_arch = "arm", test))]
 mod microcode;
+#[cfg(test)]
+mod model;
 #[cfg(target_arch = "arm")]
 mod selftest;
 
