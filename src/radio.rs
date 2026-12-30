@@ -866,7 +866,7 @@ impl Radio {
             fifo,
             if_id,
             active_channel,
-            Some((tx, &mut *sessions)),
+            Some((tx, &mut *sessions, &*crypto)),
             Some((&mut *beacons, &mut *power_save, now)),
         )?;
         match advance(
@@ -918,20 +918,23 @@ fn admit_and_prefetch(
     crypto: &mut Crypto,
     now: u32,
 ) -> Option<PendingIndication> {
-    let indication = deliver(
-        fifo,
-        Some(&mut *sessions),
-        Some(&mut *crypto),
-        claimed,
-        if_id,
-        active_channel,
-        now,
-    );
+    let indication = match take_decrypted_block_ack(fifo, sessions, tx, crypto, claimed, if_id) {
+        Some(claimed) => deliver(
+            fifo,
+            Some(&mut *sessions),
+            Some(&mut *crypto),
+            claimed,
+            if_id,
+            active_channel,
+            now,
+        ),
+        None => None,
+    };
     if let Some(next) = claim_frame(
         fifo,
         if_id,
         active_channel,
-        Some((tx, sessions)),
+        Some((tx, sessions, &*crypto)),
         Some((beacons, power_save, now)),
     ) {
         *in_flight = match advance(
@@ -952,6 +955,107 @@ fn admit_and_prefetch(
         };
     }
     indication
+}
+
+/// Act on a decrypted BlockAck action frame and release it; any other frame
+/// comes back.
+#[inline(never)]
+fn take_decrypted_block_ack(
+    fifo: &mut Fifo,
+    sessions: &mut RxBlockAck<PendingIndication>,
+    tx: &crate::tx::TxEngine,
+    crypto: &mut Crypto,
+    claimed: Claimed,
+    if_id: u8,
+) -> Option<Claimed> {
+    let Some(epoch) = claimed.key_epoch else {
+        return Some(claimed);
+    };
+    // SAFETY: the slot is claimed and was checked to fit the packet RAM; the
+    // engine is done with it, and it is only read here.
+    let frame = unsafe { frame_bytes(claimed.frame_address, claimed.frame_len) };
+    let signal = crate::vif::vif(if_id).and_then(|vif| {
+        let own = vif.own_mac.each_ref().map(core::cell::Cell::get);
+        let ap = joined_ap(vif);
+        // The key it was decrypted with is the transmitter's.
+        let peer = match ap {
+            Some(ap) => ap,
+            None => frame.get(10..16)?.try_into().ok()?,
+        };
+        let received = crate::tx::ba::parse(frame, own, peer, true)?;
+        Some((received, peer, ap.is_some()))
+    });
+    let Some((received, peer, is_station)) = signal else {
+        return Some(claimed);
+    };
+    if crypto.accept_rx_packet_number(if_id, frame, epoch) {
+        on_block_ack_action(fifo, tx, sessions, received, if_id, peer, is_station);
+        fifo.release(claimed.token);
+    } else {
+        drop_replay(fifo, claimed.token);
+    }
+    None
+}
+
+/// The peer's BlockAck action frame: its ADDBA requests and DELBAs for the
+/// receive sessions, its answers for our TX sessions.
+#[inline(never)]
+fn on_block_ack_action(
+    fifo: &mut Fifo,
+    tx: &crate::tx::TxEngine,
+    sessions: &mut RxBlockAck<PendingIndication>,
+    received: crate::tx::ba::Received,
+    if_id: u8,
+    peer: [u8; 6],
+    is_station: bool,
+) {
+    let mut discard = |indication: PendingIndication| fifo.release(indication.release);
+    match received {
+        crate::tx::ba::Received::AddbaRequest {
+            token,
+            tid,
+            immediate,
+            buffer_size,
+            ssn,
+        } => {
+            if is_station || crate::vif::peer_link(if_id, peer).is_some() {
+                let outcome = sessions.on_addba_request(
+                    peer,
+                    token,
+                    tid,
+                    immediate,
+                    buffer_size,
+                    ssn,
+                    sessions.allowed_tids(),
+                    &mut discard,
+                    &mut |slot| {
+                        #[cfg(target_arch = "arm")]
+                        crate::rx_ba::clear_pipe(slot);
+                        let _ = slot;
+                    },
+                );
+                #[cfg(target_arch = "arm")]
+                if let crate::rx_ba::Addba::Accepted { slot, .. } = outcome {
+                    crate::rx_ba::program_pipe(slot, if_id, peer, tid, ssn);
+                }
+                let _ = outcome;
+            }
+        }
+        crate::tx::ba::Received::PeerDelba { tid } => {
+            let slot = sessions.end_session(peer, tid, &mut discard);
+            #[cfg(target_arch = "arm")]
+            if let Some(slot) = slot {
+                crate::rx_ba::clear_pipe(slot);
+            }
+            let _ = slot;
+        }
+        // Our sessions with the peer, on its link.
+        received => {
+            if let Some(link) = crate::vif::peer_link(if_id, peer) {
+                tx.ba.link(link).on_received(received);
+            }
+        }
+    }
 }
 
 /// The next session frame released in order, if the host can take one.
@@ -1165,7 +1269,11 @@ fn claim_frame(
     fifo: &mut Fifo,
     if_id: u8,
     active_channel: u16,
-    mut joined: Option<(&crate::tx::TxEngine, &mut RxBlockAck<PendingIndication>)>,
+    mut joined: Option<(
+        &crate::tx::TxEngine,
+        &mut RxBlockAck<PendingIndication>,
+        &Crypto,
+    )>,
     mut beacons: Option<(
         &mut crate::beacon_loss::BeaconMonitor,
         &mut crate::power_save::StationPowerSave,
@@ -1319,7 +1427,7 @@ fn claim_frame(
 
         // The peer's BlockAckReq (20 octets, below the data-frame minimum):
         // the MAC answered it; move the session past what it gives up.
-        if let Some((_, sessions)) = &mut joined
+        if let Some((_, sessions, _)) = &mut joined
             && let Some(own) = own_mac
             && let Some(request) = BlockAckRequest::parse(frame)
             && request.header.receiver == own
@@ -1363,7 +1471,7 @@ fn claim_frame(
         if let Some(received) = crate::tx::ampdu::parse_block_ack(frame) {
             if fifo.block_ack.take(consumer, producer, consumer, next) {
                 #[cfg(target_arch = "arm")]
-                if let Some((tx, _)) = &joined {
+                if let Some((tx, _, _)) = &joined {
                     crate::tx::aggregate::on_block_ack(tx, received);
                 }
             }
@@ -1372,10 +1480,9 @@ fn claim_frame(
             continue;
         }
 
-        if let Some((tx, sessions)) = &mut joined
+        if let Some((tx, sessions, crypto)) = &mut joined
             && let Some(own) = own_mac
         {
-            let block_ack = &tx.ba;
             // An access point's peer is whichever station sent the frame.
             let peer = match (
                 ap_peer,
@@ -1387,54 +1494,12 @@ fn claim_frame(
                 (None, Some(transmitter)) => transmitter,
                 (None, None) => [0; 6],
             };
-            if let Some(received) = crate::tx::ba::parse(frame, own, peer) {
-                let mut discard = |indication: PendingIndication| fifo.release(indication.release);
-                match received {
-                    crate::tx::ba::Received::AddbaRequest {
-                        token,
-                        tid,
-                        immediate,
-                        buffer_size,
-                        ssn,
-                    } => {
-                        if ap_peer.is_some() || crate::vif::peer_link(if_id, peer).is_some() {
-                            let outcome = sessions.on_addba_request(
-                                peer,
-                                token,
-                                tid,
-                                immediate,
-                                buffer_size,
-                                ssn,
-                                sessions.allowed_tids(),
-                                &mut discard,
-                                &mut |slot| {
-                                    #[cfg(target_arch = "arm")]
-                                    crate::rx_ba::clear_pipe(slot);
-                                    let _ = slot;
-                                },
-                            );
-                            #[cfg(target_arch = "arm")]
-                            if let crate::rx_ba::Addba::Accepted { slot, .. } = outcome {
-                                crate::rx_ba::program_pipe(slot, if_id, peer, tid, ssn);
-                            }
-                            let _ = outcome;
-                        }
-                    }
-                    crate::tx::ba::Received::PeerDelba { tid } => {
-                        let slot = sessions.end_session(peer, tid, &mut discard);
-                        #[cfg(target_arch = "arm")]
-                        if let Some(slot) = slot {
-                            crate::rx_ba::clear_pipe(slot);
-                        }
-                        let _ = slot;
-                    }
-                    // Our sessions with the peer, on its link.
-                    received => {
-                        if let Some(link) = crate::vif::peer_link(if_id, peer) {
-                            block_ack.link(link).on_received(received);
-                        }
-                    }
-                }
+            // An unprotected one from a peer that protects its management
+            // frames is not to be trusted: the host drops it.
+            if let Some(received) = crate::tx::ba::parse(frame, own, peer, false)
+                && !crypto.protects_management(if_id, &peer)
+            {
+                on_block_ack_action(fifo, tx, sessions, received, if_id, peer, ap_peer.is_some());
                 fifo.release(token);
                 continue;
             }

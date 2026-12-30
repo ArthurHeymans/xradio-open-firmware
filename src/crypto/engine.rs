@@ -3,7 +3,7 @@
 //! run the same transfer through RustCrypto at once.
 
 #[cfg(target_arch = "arm")]
-use super::qos_tid;
+use super::nonce_flags;
 use super::{CCMP_HEADER_LEN, CCMP_MIC_LEN, CcmpError};
 #[cfg(target_arch = "arm")]
 use aes_registers::Interface as _;
@@ -60,7 +60,7 @@ fn hardware_ccm_context(
     }
     let mut context = [0_u8; 16];
     context[0] = 1;
-    context[1] = qos_tid(frame, frame_control)?;
+    context[1] = nonce_flags(frame, frame_control)?;
     context[2..8].copy_from_slice(&frame[10..16]);
     context[8..14].copy_from_slice(&pn);
     context[14..16].copy_from_slice(&(payload_length as u16).to_be_bytes());

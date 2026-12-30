@@ -21,7 +21,7 @@ Each stage writes its input words to `FIFO`, then a command to `COMMAND_STATUS`.
 | Command | Stage | FIFO input |
 |---|---|---|
 | `0x1100` | Load key | Four words: the 16 key bytes, little-endian, in their WSM order |
-| `0x1240` | CCM context | One 16-byte block: `[0] = 1`, `[1]` = TID, `[2..8]` = A2, `[8..14]` = PN5…PN0, `[14..16]` = payload length, big-endian |
+| `0x1240` | CCM context | One 16-byte block: `[0] = 1`, `[1]` = TID, or `0x10` for a management frame, `[2..8]` = A2, `[8..14]` = PN5…PN0, `[14..16]` = payload length, big-endian |
 | `0x1403` / `0x1402` | First AAD block | The first 16 bytes of the AAD stream; transmit / receive |
 | `0x148b` / `0x148a` | AAD tail, 22-byte AAD | Three addresses, no QoS; TX / RX |
 | `0x14ab` / `0x14aa` | AAD tail, 24-byte AAD | Three addresses, QoS; TX / RX |

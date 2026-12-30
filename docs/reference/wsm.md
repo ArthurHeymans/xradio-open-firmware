@@ -93,7 +93,7 @@ The first message the firmware sends, once the hardware is up, is `STARTUP_IND` 
 | `0x08` | hardware_id | 7 |
 | `0x0a` | hardware_sub_id | 9 |
 | `0x0c` | status | 0; the driver rejects any other value |
-| `0x0e` | firmware_capabilities | `0x8001`: bit 0, 2.4 GHz, and bit 15, peer HT. Bit 1, 5 GHz, stays clear: the XR819 has no 5 GHz radio. |
+| `0x0e` | firmware_capabilities | `0xc001`: bit 0, 2.4 GHz, bit 14, [protected management frames](ccmp.html#management-frames), and bit 15, peer HT. Bit 1, 5 GHz, stays clear: the XR819 has no 5 GHz radio. |
 | `0x10` | firmware_type | 2; the driver rejects types above 4 |
 | `0x12` | firmware_api | 1 |
 | `0x14` | firmware_build | 1 |

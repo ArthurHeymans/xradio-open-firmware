@@ -20,9 +20,10 @@ const MAX_KEYS: usize = 24;
 /// Bounded counter history for recently removed/replaced keys. These
 /// records never authorize RX or TX; only the active key table does.
 const KEY_HISTORY: usize = 4;
-const CCMP_HEADER_LEN: usize = 8;
+pub(crate) const CCMP_HEADER_LEN: usize = 8;
 const MAX_PACKET_NUMBER: u64 = 0x0000_ffff_ffff_ffff;
 pub(crate) const CCMP_MIC_LEN: usize = 8;
+pub(crate) const CCMP_OVERHEAD: usize = CCMP_HEADER_LEN + CCMP_MIC_LEN;
 const AES_GROUP: u8 = 4;
 const AES_PAIRWISE: u8 = 5;
 
@@ -39,17 +40,25 @@ enum KeyScope {
     Group { key_id: u8 },
 }
 
+/// Replay counters of a key: one per TID, one for management frames.
+const REPLAY_COUNTERS: usize = 17;
+const MANAGEMENT_COUNTER: u8 = 16;
+
 #[derive(Clone, Copy)]
 struct KeyRecord {
     if_id: u8,
     scope: KeyScope,
     key: [u8; 16],
+    /// The peer negotiated protected management frames (802.11w): its key
+    /// also covers unicast robust management frames, both ways. Not part of
+    /// `scope`: a change must not reset the key's counters.
+    protects_management: bool,
     generation: u32,
     tx_pn: u64,
     /// The last packet number accepted per TID (non-QoS data uses TID 0,
-    /// as mac80211 does). Frames reach the host without their CCMP header,
+    /// as mac80211 does), then for management frames. Frames reach the host without their CCMP header,
     /// so mac80211 cannot check replays: this is the only check.
-    rx_pn: [u64; 16],
+    rx_pn: [u64; REPLAY_COUNTERS],
 }
 
 impl KeyRecord {
@@ -114,6 +123,30 @@ fn frame_control(frame: &[u8]) -> Result<u16, CcmpError> {
         .ok_or(CcmpError::MalformedFrame)
 }
 
+/// The frames CCMP protects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Protected {
+    Data,
+    /// Deauthentication, disassociation and action frames.
+    Management,
+}
+
+impl Protected {
+    /// `None` if the frame is not marked as protected, is an authentication
+    /// frame (those use the bit for WEP), or a management frame without the
+    /// plain 24-octet header: an HT Control field follows the Order bit.
+    fn classify(frame_control: u16) -> Option<Self> {
+        if frame_control & 0x4000 == 0 {
+            return None;
+        }
+        match frame_control & 0x83fc {
+            0x00a0 | 0x00c0 | 0x00d0 => Some(Self::Management),
+            _ if frame_control & 0x000c == 0x0008 => Some(Self::Data),
+            _ => None,
+        }
+    }
+}
+
 fn header_length(frame_control: u16) -> usize {
     let mut length = if frame_control & 0x0300 == 0x0300 {
         30
@@ -155,6 +188,16 @@ pub fn strip_qos_control(frame: &mut [u8]) -> Result<usize, CcmpError> {
     Ok(frame.len() - qos_length)
 }
 
+/// Mark the management frame of `length` octets at the start of `buffer` as
+/// protected and make room for its CCMP header and MIC. Returns the new
+/// length.
+pub fn reserve_management_ccmp(buffer: &mut [u8], length: usize) -> usize {
+    const HEADER: usize = 24;
+    buffer.copy_within(HEADER..length, HEADER + CCMP_HEADER_LEN);
+    buffer[1] |= 0x40;
+    length + CCMP_OVERHEAD
+}
+
 pub fn strip_ccmp_reservation(frame: &mut [u8]) -> Result<usize, CcmpError> {
     let control = frame_control(frame)?;
     if control & 0x400c != 0x4008 {
@@ -183,6 +226,15 @@ fn qos_tid(frame: &[u8], frame_control: u16) -> Result<u8, CcmpError> {
         .get(offset)
         .map(|value| value & 0x0f)
         .ok_or(CcmpError::MalformedFrame)
+}
+
+/// The nonce's first octet: the TID, or the management bit, which keeps
+/// management nonces apart from those of data frames.
+fn nonce_flags(frame: &[u8], frame_control: u16) -> Result<u8, CcmpError> {
+    if frame_control & 0x000c == 0 {
+        return Ok(0x10);
+    }
+    qos_tid(frame, frame_control)
 }
 
 fn build_aad(frame: &[u8], frame_control: u16) -> Result<([u8; 30], usize), CcmpError> {
@@ -219,19 +271,20 @@ fn build_aad(frame: &[u8], frame_control: u16) -> Result<([u8; 30], usize), Ccmp
 #[cfg(not(target_arch = "arm"))]
 fn build_nonce(frame: &[u8], frame_control: u16, pn: [u8; 6]) -> Result<[u8; 13], CcmpError> {
     let mut nonce = [0_u8; 13];
-    nonce[0] = qos_tid(frame, frame_control)?;
+    nonce[0] = nonce_flags(frame, frame_control)?;
     nonce[1..7].copy_from_slice(frame.get(10..16).ok_or(CcmpError::MalformedFrame)?);
     nonce[7..].copy_from_slice(&pn);
     Ok(nonce)
 }
 
-/// A protected data frame's transmitter, Key ID, group addressing, TID and
-/// packet number.
+/// A protected frame's transmitter, Key ID, group addressing, replay counter
+/// and packet number.
 fn rx_packet_number(frame: &[u8]) -> Option<([u8; 6], u8, bool, u8, u64)> {
     let control = frame_control(frame).ok()?;
-    if control & 0x400c != 0x4008 {
-        return None;
-    }
+    let counter = match Protected::classify(control)? {
+        Protected::Data => qos_tid(frame, control).ok()?,
+        Protected::Management => MANAGEMENT_COUNTER,
+    };
     let header = header_length(control);
     let ccmp = frame.get(header..header + CCMP_HEADER_LEN)?;
     if ccmp[3] & 0x20 == 0 {
@@ -239,13 +292,7 @@ fn rx_packet_number(frame: &[u8]) -> Option<([u8; 6], u8, bool, u8, u64)> {
     }
     let pn = u64::from_le_bytes([ccmp[0], ccmp[1], ccmp[4], ccmp[5], ccmp[6], ccmp[7], 0, 0]);
     let transmitter = frame.get(10..16)?.try_into().ok()?;
-    Some((
-        transmitter,
-        ccmp[3] >> 6,
-        frame[4] & 1 != 0,
-        qos_tid(frame, control).ok()?,
-        pn,
-    ))
+    Some((transmitter, ccmp[3] >> 6, frame[4] & 1 != 0, counter, pn))
 }
 
 fn pn_bytes(value: u64) -> [u8; 6] {
@@ -415,13 +462,14 @@ impl Crypto {
                     key_id: data[16] & 3,
                 },
                 key: core::array::from_fn(|i| data[i]),
+                protects_management: false,
                 generation: 0,
                 tx_pn: 0,
                 // The receive sequence counter of the handshake, little
                 // endian: the last packet number the AP sent with this key.
                 rx_pn: [u64::from_le_bytes([
                     data[20], data[21], data[22], data[23], data[24], data[25], 0, 0,
-                ]); 16],
+                ]); REPLAY_COUNTERS],
             },
             AES_PAIRWISE => KeyRecord {
                 if_id,
@@ -429,9 +477,10 @@ impl Crypto {
                     peer: core::array::from_fn(|i| data[i]),
                 },
                 key: core::array::from_fn(|i| data[8 + i]),
+                protects_management: data[6] & crate::wsm::KEY_PROTECTS_MANAGEMENT != 0,
                 generation: 0,
                 tx_pn: 0,
-                rx_pn: [0; 16],
+                rx_pn: [0; REPLAY_COUNTERS],
             },
             _ => return Err(KeyError::UnsupportedType),
         };
@@ -572,6 +621,14 @@ impl Crypto {
             .unwrap_or(0)
     }
 
+    /// Whether unicast robust management frames to and from `peer` must be
+    /// protected.
+    pub fn protects_management(&self, if_id: u8, peer: &[u8; 6]) -> bool {
+        self.tx_key_slot(if_id, peer)
+            .and_then(|slot| self.keys[slot].as_ref())
+            .is_some_and(|key| key.is_pairwise_with(if_id, peer) && key.protects_management)
+    }
+
     /// The pairwise key of a unicast receiver, a group key otherwise: an
     /// access point holds its group key before any client's pairwise key.
     fn tx_key_slot(&self, if_id: u8, receiver: &[u8]) -> Option<usize> {
@@ -658,10 +715,12 @@ impl Crypto {
 
     /// Replay check of a decrypted frame on its way to the host, in the
     /// order the host gets it (after BlockAck reordering): its packet number
-    /// must exceed the last one accepted for its key and TID. Accepting it
-    /// records it. A frame whose key has gone since it was decrypted fails.
+    /// must exceed the last one accepted for its key and TID; management
+    /// frames have a counter of their own. Accepting it records it. A frame
+    /// whose key has gone since it was decrypted fails.
     pub fn accept_rx_packet_number(&mut self, if_id: u8, frame: &[u8], epoch: RxKeyEpoch) -> bool {
-        let Some((transmitter, key_id, group_addressed, tid, pn)) = rx_packet_number(frame) else {
+        let Some((transmitter, key_id, group_addressed, counter, pn)) = rx_packet_number(frame)
+        else {
             return false;
         };
         let slot = usize::from(epoch.slot);
@@ -681,7 +740,7 @@ impl Crypto {
         if !matches_scope {
             return false;
         }
-        let last = &mut record.rx_pn[usize::from(tid)];
+        let last = &mut record.rx_pn[usize::from(counter)];
         if pn <= *last {
             return false;
         }
@@ -809,13 +868,26 @@ impl Crypto {
         self.engine.start(frame, &transfer)
     }
 
-    /// Encrypt a frame and wait for the engine (single management frames).
-    /// A transfer already running is waited out; its outcome is kept.
-    pub fn encrypt_now(&mut self, frame: &mut [u8], if_id: u8) -> Result<(), CcmpError> {
+    /// Encrypt a frame marked as protected and wait for the engine (frames
+    /// sent one at a time). A transfer already running is waited out; its
+    /// outcome is kept. `false` if there was nothing to do: the frame is not
+    /// protected, or is a management frame the host encrypted itself.
+    pub fn encrypt_now(&mut self, frame: &mut [u8], if_id: u8) -> Result<bool, CcmpError> {
         let control = frame_control(frame)?;
-        if control & 0x400c != 0x4008 {
-            return Ok(());
-        }
+        let Some(protected) = Protected::classify(control) else {
+            // The host left a robust management frame to us, but with a
+            // header we cannot seal: it must not go out in the clear.
+            let robust = matches!(control & 0x40fc, 0x40a0 | 0x40c0 | 0x40d0);
+            return match frame
+                .get(4..10)
+                .and_then(|receiver| receiver.try_into().ok())
+            {
+                Some(receiver) if robust && self.protects_management(if_id, receiver) => {
+                    Err(CcmpError::MalformedFrame)
+                }
+                _ => Ok(false),
+            };
+        };
         let header = header_length(control);
         if frame.len() < header + CCMP_HEADER_LEN + CCMP_MIC_LEN {
             return Err(CcmpError::MalformedFrame);
@@ -823,6 +895,9 @@ impl Crypto {
         let receiver: [u8; 6] = frame[4..10]
             .try_into()
             .map_err(|_| CcmpError::MalformedFrame)?;
+        if protected == Protected::Management && !self.protects_management(if_id, &receiver) {
+            return Ok(false);
+        }
         let key_slot = self
             .tx_key_slot(if_id, &receiver)
             .ok_or(CcmpError::MissingKey)?;
@@ -834,7 +909,7 @@ impl Crypto {
         if outcome == Err(CcmpError::HardwareTimeout) {
             crate::halt_always!();
         }
-        outcome
+        outcome.map(|()| true)
     }
 
     /// Start decrypting a received frame in place.
@@ -846,8 +921,19 @@ impl Crypto {
     /// of this same `Crypto`.
     pub unsafe fn start_rx(&mut self, frame: &mut [u8], if_id: u8) -> Result<Started, CcmpError> {
         let control = frame_control(frame)?;
-        if control & 0x400c != 0x4008 {
-            return Ok(Started::Plain);
+        match Protected::classify(control) {
+            None => return Ok(Started::Plain),
+            Some(Protected::Data) => {}
+            // Without a key for them they are the host's to judge.
+            Some(Protected::Management) => {
+                let transmitter = frame
+                    .get(10..16)
+                    .and_then(|address| address.try_into().ok())
+                    .ok_or(CcmpError::MalformedFrame)?;
+                if frame[4] & 1 != 0 || !self.protects_management(if_id, transmitter) {
+                    return Ok(Started::Plain);
+                }
+            }
         }
         let header = header_length(control);
         if frame.len() < header + CCMP_HEADER_LEN + CCMP_MIC_LEN {
@@ -944,7 +1030,8 @@ mod tests {
             key,
             generation: 0,
             tx_pn: 0,
-            rx_pn: [0; 16],
+            protects_management: false,
+            rx_pn: [0; REPLAY_COUNTERS],
         }
     }
 
@@ -1452,13 +1539,13 @@ mod tests {
         let mut crypto = Crypto::new();
         for value in 0..KEY_HISTORY {
             install_pairwise(&mut crypto, 0, [value as u8; 16]);
-            crypto.slot(0).rx_pn = [100 + value as u64; 16];
+            crypto.slot(0).rx_pn = [100 + value as u64; REPLAY_COUNTERS];
             crypto.remove_key(0);
         }
         install_pairwise(&mut crypto, 0, [0x70; 16]);
         crypto.slot(0).tx_pn = 1000;
         install_pairwise(&mut crypto, 0, [0; 16]);
-        assert_eq!(crypto.slot(0).rx_pn, [100; 16]);
+        assert_eq!(crypto.slot(0).rx_pn, [100; REPLAY_COUNTERS]);
         assert_eq!(
             crypto.slot(0).tx_pn,
             1000,
@@ -1631,6 +1718,91 @@ mod tests {
         );
         crypto.remove_key(5);
         assert!(crypto.tx_key(0, &[0xff; 6]).is_none());
+    }
+
+    /// IEEE 802.11-2012 M.9.2: a protected unicast deauthentication frame.
+    const PROTECTED_DEAUTH: [u8; 42] = [
+        0xc0, 0x40, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x00, 0x01, 0x00, 0x00, 0x20, 0x00, 0x00,
+        0x00, 0x00, 0x1d, 0x07, 0xca, 0xfd, 0x04, 0x09, 0xbb, 0x8b, 0xaf, 0xef,
+    ];
+    const DEAUTH_KEY: [u8; 16] = [
+        0x66, 0xed, 0x21, 0x04, 0x2f, 0x9f, 0x26, 0xd7, 0x11, 0x57, 0x06, 0xe4, 0x04, 0x14, 0xcf,
+        0x2e,
+    ];
+
+    fn install_deauth_key(crypto: &mut Crypto, peer: &[u8], protects_management: bool) {
+        let mut data = [0; 40];
+        data[..6].copy_from_slice(peer);
+        data[6] = u8::from(protects_management);
+        data[8..24].copy_from_slice(&DEAUTH_KEY);
+        let request = crate::wsm::AddKeyRequest {
+            key_type: AES_PAIRWISE,
+            index: 0,
+            data: &data,
+        };
+        crypto.add_key(0, &request).unwrap();
+    }
+
+    #[test]
+    fn management_frames_are_sealed_for_a_peer_that_protects_them() {
+        let mut frame = [0; 42];
+        frame[..24].copy_from_slice(&PROTECTED_DEAUTH[..24]);
+        frame[1] = 0;
+        frame[24..26].copy_from_slice(&[2, 0]);
+        assert_eq!(reserve_management_ccmp(&mut frame, 26), 42);
+
+        let mut crypto = Crypto::new();
+        install_deauth_key(&mut crypto, &PROTECTED_DEAUTH[4..10], true);
+        assert_eq!(crypto.encrypt_now(&mut frame, 0), Ok(true));
+        assert_eq!(frame, PROTECTED_DEAUTH);
+    }
+
+    #[test]
+    fn protected_management_frames_are_opened_once() {
+        let mut crypto = Crypto::new();
+        install_deauth_key(&mut crypto, &PROTECTED_DEAUTH[10..16], true);
+        let mut frame = PROTECTED_DEAUTH;
+        let epoch = decrypt_rx_epoch(&mut crypto, &mut frame, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame[32..34], [2, 0]);
+        // A data frame's packet number does not hold it back; its own does.
+        crypto.slot(0).rx_pn[..16].fill(9);
+        assert!(crypto.accept_rx_packet_number(0, &frame, epoch));
+        assert!(!crypto.accept_rx_packet_number(0, &frame, epoch));
+
+        let mut forged = PROTECTED_DEAUTH;
+        forged[32] ^= 1;
+        assert_eq!(
+            decrypt_rx_frame(&mut crypto, &mut forged, 0),
+            Err(CcmpError::Authentication)
+        );
+    }
+
+    /// Without the key's flag the host protects management frames itself.
+    #[test]
+    fn protected_management_frames_of_other_peers_are_left_alone() {
+        for address in [4..10, 10..16] {
+            let mut crypto = Crypto::new();
+            install_deauth_key(&mut crypto, &PROTECTED_DEAUTH[address], false);
+            let mut frame = PROTECTED_DEAUTH;
+            assert_eq!(crypto.encrypt_now(&mut frame, 0), Ok(false));
+            assert_eq!(decrypt_rx_frame(&mut crypto, &mut frame, 0), Ok(false));
+            assert_eq!(frame, PROTECTED_DEAUTH);
+        }
+    }
+
+    #[test]
+    fn a_management_frame_that_cannot_be_sealed_is_refused() {
+        let mut crypto = Crypto::new();
+        install_deauth_key(&mut crypto, &PROTECTED_DEAUTH[4..10], true);
+        let mut frame = PROTECTED_DEAUTH;
+        frame[1] |= 0x80; // Order: an HT Control field follows the header.
+        assert_eq!(
+            crypto.encrypt_now(&mut frame, 0),
+            Err(CcmpError::MalformedFrame)
+        );
     }
 
     /// The engine reports an empty payload as done without checking its MIC.

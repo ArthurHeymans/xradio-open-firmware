@@ -280,20 +280,19 @@ fn load_protected_host_frame(
     if_id: u8,
 ) -> Result<(), ProbeBuildError> {
     load_host_frame(contexts, id, frame)?;
-    let frame_control = u16::from_le_bytes([frame[0], frame[1]]);
-    if frame_control & 0x400c != 0x4008 {
-        return Ok(());
-    }
     let context = contexts.get(id);
     // SAFETY: the context was just taken for this frame and owns its
     // packet-RAM buffer; nothing else touches it until it is published.
     let loaded =
         unsafe { core::slice::from_raw_parts_mut(context.frame.get() as *mut u8, frame.len()) };
-    if crypto.encrypt_now(loaded, if_id).is_err() {
-        contexts.free(id);
-        return Err(ProbeBuildError::CryptoFailure);
+    match crypto.encrypt_now(loaded, if_id) {
+        Ok(true) => context.terminal_status.set(0x0010),
+        Ok(false) => {}
+        Err(_) => {
+            contexts.free(id);
+            return Err(ProbeBuildError::CryptoFailure);
+        }
     }
-    context.terminal_status.set(0x0010);
     Ok(())
 }
 
@@ -730,13 +729,14 @@ pub fn publish_block_ack_frame(
     };
     let own = vif.own_mac.each_ref().map(Cell::get);
     let bssid = vif.bssid.each_ref().map(Cell::get);
-    let mut bytes = [0; 33];
+    let mut bytes = [0; 33 + crate::crypto::CCMP_OVERHEAD];
     // WSM queues: 0 BE, 1 BK, 2 VI, 3 VO. Session setup goes on VO; a
     // BlockAckReq on its TID's access category, as mac80211 sends it.
     let (length, queue_id) = match frame {
         ba::Outgoing::AddbaRequest { tid, token } => {
-            bytes = ba::addba_request(recipient, own, bssid, token, tid, ssn);
-            (bytes.len(), 3)
+            let request = ba::addba_request(recipient, own, bssid, token, tid, ssn);
+            bytes[..request.len()].copy_from_slice(&request);
+            (request.len(), 3)
         }
         ba::Outgoing::BlockAckRequest { tid, .. } => {
             bytes[..20].copy_from_slice(&ba::block_ack_request(recipient, own, tid, ssn));
@@ -749,9 +749,18 @@ pub fn publish_block_ack_frame(
             status,
             window,
         } => {
-            bytes = ba::addba_response(requester, own, bssid, token, status, tid, window);
-            (bytes.len(), 3)
+            let response = ba::addba_response(requester, own, bssid, token, status, tid, window);
+            bytes[..response.len()].copy_from_slice(&response);
+            (response.len(), 3)
         }
+    };
+    // Control frames are never protected.
+    let length = match frame {
+        ba::Outgoing::BlockAckRequest { .. } => length,
+        _ if crypto.protects_management(if_id, &recipient) => {
+            crate::crypto::reserve_management_ccmp(&mut bytes, length)
+        }
+        _ => length,
     };
     // A BlockAckReq goes at 24 Mbit/s, mandatory for every OFDM station, and
     // is answered at that rate: about 80 us on air instead of 850 us at the

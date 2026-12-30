@@ -207,7 +207,9 @@ fn received_frame(frame: &[u8], now: u32) {
     }
     let own = [2, 0, 0, 0, 0, 1];
     let peer = frame.get(10..16).map_or([0; 6], |a| a.try_into().unwrap());
-    let _ = crate::tx::ba::parse(frame, own, peer);
+    for decrypted in [false, true] {
+        let _ = crate::tx::ba::parse(frame, own, peer, decrypted);
+    }
     let _ = crate::crypto::is_protected_eapol(frame);
     let _ = power_save::beacon_timing(frame, now);
     let _ = power_save::tim(frame);
