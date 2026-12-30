@@ -21,7 +21,7 @@ Bytes 0 to 3 are entry points in the first 256 bytes. The code starts at byte 6.
 | 3 | A command with bit 11 set, and after the last block if the program left status bit 3 set and more than 16 bytes of data and MIC remained |
 | 4, 5 | Never seen to run |
 
-A DMA transfer runs entry 2 once per block, so each run may take one block from the input and push one block to the output.
+A DMA transfer runs entry 2 once per block, so each run may take one block from the input and push one block to the output. A transfer of length 0 runs no entry: it raises the completion interrupt without checking or writing a MIC, leaves STATUS as it was, and made the MIC check of the next frame fail. The firmware refuses empty payloads, and its program clears STATUS for every frame.
 
 ## Registers and buses
 
@@ -81,7 +81,7 @@ Branches stay inside their 256-byte page. The flags come from the last ACC or CN
 |---|---|
 | `2n` | Clock R (bit 0), W (bit 1), K (bit 2) and S (bit 3) |
 | `4n` | X: A is IN (bit 0) or R (bit 1); B is IN (bit 2) or the selected bank (bit 3) |
-| `5n` | Y: CIPHER (bit 0), the selected bank (bit 1); B as for `4n` |
+| `5n` | Y: B as for `4n` (bits 2 and 3), xor CIPHER (bit 0), xor the selected bank (bit 1) |
 | `60`, `61`, `62`, `66` | R loads X, Y, itself or K |
 | `68`, `69` | Select bank W; W and S load X, or Y; Z is the same bus |
 | `6a`, `6b` | Select bank W; W and S load W; Z is X, or Y |
@@ -143,7 +143,7 @@ With `FILL` 0 the tail is zero. For example, X = R xor IN with bit 1 set gives R
 
 ### Output
 
-A stream pushes four words, or with `FILL` 0 only the words that hold bytes before the tail. The DMA then writes bytes in order up to the length of the transfer, and drops the rest.
+A stream pushes four words, or with `FILL` 0 only the words that hold bytes before the tail. The DMA then writes bytes in order up to the length of the transfer, and drops the rest. When the destination is not word-aligned, the last bytes reach memory only once another word has been pushed.
 
 ### Not understood
 
@@ -165,7 +165,10 @@ The cipher does not hold its result: it leaves when it is ready, and is lost if 
 
 | Program | Size | Purpose |
 |---|---|---|
-| AES | 430 bytes | CCMP, and CMAC for protected management frames. [`src/init_data.rs`](https://github.com/ArthurHeymans/xradio-open-firmware/blob/main/src/init_data.rs) holds the vendor's bytes. |
-| SMS4 | 330 bytes | WAPI. Only in the vendor firmware, which uploads whichever program a frame needs. |
+| This firmware's | under 512 bytes | CCMP. [`src/crypto/microcode.rs`](https://github.com/ArthurHeymans/xradio-open-firmware/blob/main/src/crypto/microcode.rs) holds the source, assembled at compile time. |
+| Vendor AES | 430 bytes | CCMP, and CMAC for protected management frames |
+| Vendor SMS4 | 330 bytes | WAPI |
 
-In 200 transfers each with random keys and lengths, the CMAC results of the first program and the WAPI encryption results of the second matched a software model.
+The vendor firmware uploads whichever of its programs a frame needs. In 200 transfers each with random keys and lengths, the CMAC results of the first and the WAPI encryption results of the second matched a software model.
+
+This firmware's program takes the same commands for CCMP as the vendor's and does not support CMAC. It was tested against a software model with payloads of 1 to 69 bytes, and every third length up to 478, for encryption, decryption and rejection of a changed frame, and at all four byte alignments. A 480-byte payload takes 48 µs, against 40 µs for the vendor's program.

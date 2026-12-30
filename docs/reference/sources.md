@@ -17,7 +17,7 @@ Paths are relative to the repository root. The Rust sources are the primary reco
 | A-MPDU | `src/tx/aggregate.rs`, `src/tx/ampdu.rs` | Aggregate command streams, BlockAck resolution |
 | MAC | `src/mac.rs` | Mode words, response slots, slot timings, descriptor templates |
 | TX pipes | `src/tx/pipe.rs`, `src/tx/event.rs` | Ring layout, `GO`, event and scheduler words |
-| AES/CCMP | `src/crypto/engine.rs`, `src/crypto/mod.rs` | Command order, AAD masks, the start-up self-test |
+| AES/CCMP | `src/crypto/engine.rs`, `src/crypto/microcode.rs`, `src/crypto/selftest.rs`, `src/crypto/mod.rs` | Command order, the engine's program, AAD masks, the start-up self-test |
 | Packet RAM | `src/packet_ram.rs`, `link-main-low.x` | Object layout, address encoders |
 | Loader | `src/loader.rs`, `src/download.rs`, `src/init_data.rs` | The 41 register writes, the PHY tables, the download protocol |
 | Image packer | `xtask/src/image.rs` | Container records built from the ELF |
