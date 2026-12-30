@@ -205,7 +205,9 @@ const SOURCE: &[Op] = &[
 
     At(Label::Key),
         Call(Label::Reset), SetCipher,
-        Bus(A::In, B::Zero), Clock(K), Fifo(Fifo::In), LoadKey(true), Call(Label::Pass),
+        // K loads X or Y as the output does, and only X has the key.
+        Bus(A::In, B::Zero), Bank(Reg::W, Load::X), Clock(K),
+        Fifo(Fifo::In), LoadKey(true), Call(Label::Pass),
         Fifo(Fifo::Off), LoadKey(false), Wait,
 
     // The context is 01, the nonce and the payload length. The counter block

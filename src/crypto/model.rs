@@ -775,3 +775,41 @@ fn program_rejects_changed_frames() {
         }
     }
 }
+
+#[test]
+fn settings_of_an_earlier_transfer_do_not_matter() {
+    let aad = bytes::<24>(1);
+    let frame = Frame {
+        key: bytes(2),
+        nonce: bytes(3),
+        aad: &aad,
+    };
+    let payload = bytes::<21>(4);
+    let sealed = frame.reference(&payload);
+    let settings = [0, 0xf].into_iter().flat_map(|clock| {
+        [(0, B::Zero), (2, B::Zero), (0, B::Bank), (2, B::Bank)]
+            .into_iter()
+            .flat_map(move |(a, b)| {
+                (0..3).flat_map(move |r| {
+                    (0..8).flat_map(move |bank| {
+                        (0..3).map(move |fill| Controls {
+                            clock,
+                            a,
+                            b,
+                            r,
+                            bank,
+                            fill,
+                            ..Controls::default()
+                        })
+                    })
+                })
+            })
+    });
+    for controls in settings {
+        let mut model = Model::new(&PROGRAM);
+        model.controls = controls;
+        frame.load_key(&mut model).unwrap();
+        let output = frame.run(&mut model, &payload, 21, false).map(|run| run.0);
+        assert_eq!(output.as_ref(), Ok(&sealed), "{controls:?}");
+    }
+}
