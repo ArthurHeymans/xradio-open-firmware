@@ -904,9 +904,9 @@ impl<'a> TxRequest<'a> {
         self.frame[4] & 1 == 0
     }
 
-    pub fn is_unicast_management(&self) -> bool {
+    pub fn is_management(&self) -> bool {
         let frame_control = u16::from_le_bytes([self.frame[0], self.frame[1]]);
-        frame_control & 0x000c == 0 && self.frame[4] & 1 == 0
+        frame_control & 0x000c == 0
     }
 
     pub fn is_unicast_eapol(&self) -> bool {
@@ -1924,7 +1924,7 @@ mod tests {
         assert_eq!(request.max_tx_rate, 6);
         assert_eq!(request.queue_id, 3);
         assert_eq!(&request.frame[..2], &0x00b0_u16.to_le_bytes());
-        assert!(request.is_unicast_management());
+        assert!(request.is_management());
     }
 
     #[test]
@@ -1937,7 +1937,7 @@ mod tests {
             .copy_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
 
         let request = TxRequest::parse(&payload).unwrap();
-        assert!(!request.is_unicast_management());
+        assert!(!request.is_management());
         assert!(request.is_unicast_data());
         assert!(request.is_unicast_eapol());
 
