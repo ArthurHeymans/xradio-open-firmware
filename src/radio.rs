@@ -194,7 +194,7 @@ fn management_ds_channel(frame: &[u8]) -> Option<u8> {
 
 fn normalize_offset(mut offset: u32) -> u32 {
     offset &= FIFO_MASK;
-    if offset >= FIFO_SIZE {
+    while offset >= FIFO_SIZE {
         offset -= FIFO_SIZE;
     }
     offset
@@ -1800,6 +1800,8 @@ mod tests {
         assert_eq!(next_offset(0, 100), 0x90);
         assert_eq!(next_offset(0x6fc0, 64), 0x2c);
         assert_eq!(normalize_offset(0x7000), 0);
+        // A damaged header can claim any length; its successor stays in the FIFO.
+        assert_eq!(next_offset(0x6ffc, u16::MAX), 0x2028);
         assert_eq!(available_bytes(0x6ff0, 0x20), 0x30);
         assert!(slot_data_fits_packet_ram(0x6f00, 100));
         assert!(slot_data_fits_packet_ram(0x6fc0, 64));
