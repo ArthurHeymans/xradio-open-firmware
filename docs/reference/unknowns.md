@@ -6,7 +6,7 @@ Each question below names the experiment that would settle it. Contributions of 
 
 | Question | Current state | Test that would settle it |
 |---|---|---|
-| Which AES line, IRQ 18 or 20, signals which direction? | Both are registered; which carries which direction is not known | Single TX-only and RX-only transfers with one line masked |
+| What raises IRQ 18? | The firmware accepts it as AES completion, but [only IRQ 20 has been seen](aes.html#completion). It may belong to the RC4 engine at `0x09c1_0000` <span class="tag hypothesis">hypothesis</span> | Start a transfer on that engine and watch both lines |
 | What do the IRQ 4 and IRQ 21 handlers do? | Unknown; both left disabled | Trace the vendor callbacks' first register access |
 | Is IRQ 26 the TSF adjustment? | <span class="tag inferred">inferred</span> | Force a TSF sync from a beacon and watch `TSF_CONTROL` |
 | What do the routing words at `0x0abb_0010`–`0x0abb_0030` do? | Replaying them changed nothing measurable; their meaning is unknown | Vary one word at a time and measure per-source interrupt latency |
@@ -17,4 +17,3 @@ Each question below names the experiment that would settle it. Contributions of 
 | Who clears HIF `STARTUP_STATUS` bit 10? | Unknown | Trace the host's SDIO register writes during probe |
 | Why does sleeping between frames lose frames with the "minimal" host driver only? | Unknown; avoided by the current sleep policy | Compare the two drivers' SDIO traffic around a lost frame |
 | Why does the `START_REQ` confirmation fail after a rebind? | The kernel logged a failed confirmation for `START_REQ` (`0x0017`) in the [rebind retest](../orange-pi-zero-smoke.html#2026-11-19-rebind-and-wpa2-retest), although the access point then worked | Repeat AP start after a rebind with WSM tracing and compare the confirmation status with a cold boot |
-| What are the 430 AES initialization bytes? | Unknown format; needed or not is unknown | Run CCMP without streaming them |
