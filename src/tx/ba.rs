@@ -471,7 +471,7 @@ pub fn addba_response(
     frame
 }
 
-/// ADDBA request (action frame, not robust, so never protected).
+/// ADDBA request.
 pub fn addba_request(
     receiver: [u8; 6],
     transmitter: [u8; 6],
@@ -510,47 +510,57 @@ pub fn block_ack_request(receiver: [u8; 6], transmitter: [u8; 6], tid: u8, ssn: 
     frame
 }
 
-/// Recognize a BlockAck action frame for one of our sessions, sent to `own`
-/// by `peer`. Other frames, including the peer's ADDBA requests and DELBAs
-/// for its own sessions, are left for the host.
-pub fn parse(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<Received> {
+/// Recognize a BlockAck action frame sent to `own` by `peer`. `decrypted`:
+/// the frame passed CCMP, and still has its CCMP header and MIC. A protected
+/// frame that was not decrypted is not recognized.
+pub fn parse(frame: &[u8], own: [u8; 6], peer: [u8; 6], decrypted: bool) -> Option<Received> {
     let frame_control = u16::from_le_bytes([*frame.first()?, *frame.get(1)?]);
-    // Unprotected management action frame from the peer to us.
-    if frame_control & 0x40fc != 0x00d0
+    let protected = frame_control & 0x4000 != 0;
+    // Management action frame from the peer to us, with a plain header.
+    if frame_control & 0x83fc != 0x00d0
+        || protected != decrypted
         || frame.get(4..10)? != own
         || frame.get(10..16)? != peer
-        || *frame.get(24)? != CATEGORY_BLOCK_ACK
     {
+        return None;
+    }
+    let body = if decrypted {
+        let end = frame.len().checked_sub(crate::crypto::CCMP_MIC_LEN)?;
+        frame.get(24 + crate::crypto::CCMP_HEADER_LEN..end)?
+    } else {
+        frame.get(24..)?
+    };
+    if *body.first()? != CATEGORY_BLOCK_ACK {
         return None;
     }
     let u16_at = |offset: usize| {
         Some(u16::from_le_bytes([
-            *frame.get(offset)?,
-            *frame.get(offset + 1)?,
+            *body.get(offset)?,
+            *body.get(offset + 1)?,
         ]))
     };
-    match *frame.get(25)? {
-        ACTION_ADDBA_RESPONSE => {
-            let parameters = u16_at(29)?;
+    match *body.get(1)? {
+        ACTION_ADDBA_RESPONSE if body.len() >= 9 => {
+            let parameters = u16_at(5)?;
             Some(Received::AddbaResponse {
-                token: *frame.get(26)?,
-                status: u16_at(27)?,
+                token: *body.get(2)?,
+                status: u16_at(3)?,
                 tid: ((parameters >> 2) & 0x0f) as u8,
                 buffer_size: parameters >> 6,
             })
         }
-        ACTION_ADDBA_REQUEST => {
-            let parameters = u16_at(27)?;
+        ACTION_ADDBA_REQUEST if body.len() >= 9 => {
+            let parameters = u16_at(3)?;
             Some(Received::AddbaRequest {
-                token: *frame.get(26)?,
+                token: *body.get(2)?,
                 tid: ((parameters >> 2) & 0x0f) as u8,
                 immediate: parameters & (1 << 1) != 0,
                 buffer_size: parameters >> 6,
-                ssn: u16_at(31)? >> 4,
+                ssn: u16_at(7)? >> 4,
             })
         }
-        ACTION_DELBA => {
-            let parameters = u16_at(26)?;
+        ACTION_DELBA if body.len() >= 6 => {
+            let parameters = u16_at(2)?;
             let tid = (parameters >> 12) as u8;
             // Initiator clear: the sender is the recipient, so the session
             // is our TX session; set: it is the peer's session to us.
@@ -593,7 +603,7 @@ mod tests {
         // The AP's response on air: 03 01 01 0000 0304 0000.
         let response = action(1, &[1, 0, 0, 0x03, 0x04, 0, 0]);
         assert_eq!(
-            parse(&response, OWN, PEER),
+            parse(&response, OWN, PEER, false),
             Some(Received::AddbaResponse {
                 token: 1,
                 status: 0,
@@ -603,16 +613,21 @@ mod tests {
         );
         // The AP's DELBA for its own session (initiator set) ends our RX session.
         assert_eq!(
-            parse(&action(2, &[0x00, 0x78, 0x25, 0]), OWN, PEER),
+            parse(&action(2, &[0x00, 0x78, 0x25, 0]), OWN, PEER, false),
             Some(Received::PeerDelba { tid: 7 })
         );
         assert_eq!(
-            parse(&action(2, &[0x00, 0x50, 0x25, 0]), OWN, PEER),
+            parse(&action(2, &[0x00, 0x50, 0x25, 0]), OWN, PEER, false),
             Some(Received::Delba { tid: 5 })
         );
         // The AP's own request: A-MSDU and immediate policy, TID 0, window 64, SSN 20.
         assert_eq!(
-            parse(&action(0, &[1, 0x03, 0x10, 0, 0, 0x40, 0x01]), OWN, PEER),
+            parse(
+                &action(0, &[1, 0x03, 0x10, 0, 0, 0x40, 0x01]),
+                OWN,
+                PEER,
+                false
+            ),
             Some(Received::AddbaRequest {
                 token: 1,
                 tid: 0,
@@ -624,7 +639,9 @@ mod tests {
         let answer = addba_response(PEER, OWN, PEER, 1, 0, 0, 16);
         assert_eq!(&answer[24..], &[3, 1, 1, 0, 0, 0x02, 0x04, 0, 0]);
         // Frames from anyone else go to the host.
-        assert_eq!(parse(&response, OWN, OWN), None);
+        assert_eq!(parse(&response, OWN, OWN, false), None);
+        // Not protected, so not decrypted.
+        assert_eq!(parse(&response, OWN, PEER, true), None);
     }
 
     #[test]

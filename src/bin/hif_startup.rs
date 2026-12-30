@@ -238,7 +238,9 @@ fn main() -> ! {
             hardware_sub_id: 9,
             // Bit 0 advertises 2.4 GHz. XR819 has no 5 GHz radio, so bit 1 must
             // remain clear or cw1200 exposes a phantom 5 GHz band.
-            firmware_capabilities: 1 | xr819_firmware::wsm::CAP_PEER_HT,
+            firmware_capabilities: 1
+                | xr819_firmware::wsm::CAP_PEER_HT
+                | xr819_firmware::wsm::CAP_PROTECTS_MANAGEMENT,
             firmware_type: 2,
             firmware_api: 1,
             firmware_build: 1,

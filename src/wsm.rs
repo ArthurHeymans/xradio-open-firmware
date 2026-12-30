@@ -18,6 +18,8 @@ pub const STARTUP_IND_ID: u16 = 0x0801;
 pub const SCAN_COMPLETE_IND_ID: u16 = 0x0806;
 /// XR819 open firmware only, not a vendor WSM capability.
 pub const CAP_PEER_HT: u16 = 1 << 15;
+/// Honours [`KEY_PROTECTS_MANAGEMENT`] (open firmware only).
+pub const CAP_PROTECTS_MANAGEMENT: u16 = 1 << 14;
 /// HT capabilities of a peer (open firmware only).
 pub const MIB_ID_PEER_HT: u16 = 0xff49;
 /// Set the MAC address and other device configuration.
@@ -400,6 +402,10 @@ impl WriteMibRequest<'_> {
         Ok(WriteMibRequest { mib_id, data })
     }
 }
+
+/// In octet 6 of an AES pairwise key, reserved in the original interface: the
+/// peer uses protected management frames, and the firmware protects them.
+pub const KEY_PROTECTS_MANAGEMENT: u8 = 1 << 0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AddKeyRequest<'a> {

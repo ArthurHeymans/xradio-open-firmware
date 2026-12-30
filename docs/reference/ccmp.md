@@ -22,6 +22,15 @@ classify the frame
     |-- start the next queued operation
 ```
 
+## Management frames
+
+A peer with protected management frames (802.11w, required by WPA3) also uses its pairwise key for unicast deauthentication, disassociation and robust action frames. The host says so in octet 6 of the pairwise key it installs, `KEY_PROTECTS_MANAGEMENT` in [`src/wsm.rs`](https://github.com/ArthurHeymans/xradio-open-firmware/blob/main/src/wsm.rs). For such a peer the firmware:
+
+- encrypts and decrypts these frames, with the key's one transmit packet number and a replay counter of their own;
+- protects the ADDBA requests and responses it sends itself, and leaves unprotected ones from the peer to the host, which drops them.
+
+The firmware does all of it because the host cannot do a part: both send unicast management frames, and two packet number counters for them on one key would repeat nonces. Without the flag these frames pass unchanged, and the host protects them if it has to. Group-addressed management frames carry a CMAC instead, which the host adds and checks.
+
 ## Invariants
 
 - One transfer at a time, device-wide.
